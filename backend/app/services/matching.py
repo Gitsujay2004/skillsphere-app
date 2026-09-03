@@ -2,6 +2,7 @@ import json
 import os
 import re
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 from app.models.user import User, TeachingSkill
@@ -12,6 +13,31 @@ logger = logging.getLogger(__name__)
 EXPERIENCE_SCORES = {"Beginner": 1, "Intermediate": 2, "Expert": 3}
 
 LOCAL_WEIGHTS = {"rating": 0.4, "experience": 0.3, "video_quality": 0.3}
+
+MATCH_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+
+def _matches_signature(user: User) -> str:
+    """Canonical signature of the inputs that drive match scoring."""
+    teaching = sorted(s.skill_name.lower().strip() for s in user.skills_teaching)
+    learning = sorted(s.lower().strip() for s in user.skills_learning)
+    return "::".join(teaching) + "|" + "::".join(learning)
+
+
+def invalidate_matches_cache(user: User) -> None:
+    """Drop the cached match results (caller is responsible for saving)."""
+    user.cached_matches = None
+    user.cached_matches_updated_at = None
+    user.cached_matches_signature = None
+
+
+async def _cache_matches(user: User, signature: str, matches: list) -> None:
+    if not matches:
+        return
+    user.cached_matches = matches
+    user.cached_matches_signature = signature
+    user.cached_matches_updated_at = datetime.utcnow()
+    await user.save()
 
 
 def _local_score(candidate: dict) -> float:
@@ -35,6 +61,13 @@ def _local_score(candidate: dict) -> float:
 
 
 async def _db_filter(user: User) -> list[User]:
+    """Return candidate users relevant to the CURRENT user.
+
+    Candidates teach a skill the current user wants to learn, OR want to learn a
+    skill the current user teaches. Candidate selection is driven entirely by the
+    current user's own skills (never a static/global "top teachers" set), and the
+    current user is always excluded from their own pool.
+    """
     user_learning = {s.lower() for s in user.skills_learning}
     user_teaching = {s.skill_name.lower() for s in user.skills_teaching}
 
@@ -43,25 +76,48 @@ async def _db_filter(user: User) -> list[User]:
 
     current_user_id = str(user.id)
 
-    all_users = await User.find_many(
-        User.email_verified == True,
-        User.profile_complete == True,
-        User.id != user.id,
-    ).limit(200).to_list()
+    # Skill-driven prefilter (instead of "first N users"): query users whose
+    # nested teaching/learning skill lists intersect the current user's skills.
+    # This keeps the candidate pool personalized and avoids a global truncation.
+    collection = User.get_motor_collection()
+    teach_names = [s.lower() for s in user_learning]
+    learn_names = [s.lower() for s in user_teaching]
+
+    query = {
+        "email_verified": True,
+        "profile_complete": True,
+        "_id": {"$ne": user.id},
+    }
+    if teach_names and learn_names:
+        query["$or"] = [
+            {"skills_teaching.skill_name": {"$in": teach_names}},
+            {"skills_learning": {"$in": learn_names}},
+        ]
+    elif teach_names:
+        query["skills_teaching.skill_name"] = {"$in": teach_names}
+    elif learn_names:
+        query["skills_learning"] = {"$in": learn_names}
+
+    all_users = [u async for u in collection.find(query).limit(500)]
 
     candidates = []
     for u in all_users:
-        if str(u.id) == current_user_id:
+        if str(u["_id"]) == current_user_id:
             continue
 
-        u_teach = {s.skill_name.lower() for s in u.skills_teaching}
-        u_learn = {s.lower() for s in u.skills_learning}
+        try:
+            model = User.model_validate(u)
+        except Exception:
+            continue
+
+        u_teach = {s.skill_name.lower() for s in model.skills_teaching}
+        u_learn = {s.lower() for s in model.skills_learning}
 
         teaches_what_i_learn = u_teach & user_learning
         learns_what_i_teach = u_learn & user_teaching
 
         if teaches_what_i_learn or learns_what_i_teach:
-            candidates.append(u)
+            candidates.append(model)
 
     return candidates
 
@@ -124,15 +180,19 @@ async def _score_video_quality(video_url: str, skill_name: str) -> Optional[floa
     return None
 
 
-async def _gemini_rank(candidates_data: list[dict]) -> list[dict]:
+async def _gemini_rank(candidates_data: list[dict], learner_context: dict) -> list[dict]:
     if not candidates_data:
         return []
 
     prompt = (
         "You are a skill-matching AI for a peer-to-peer learning platform called SkillSphere. "
-        "Rank the following candidates based on how good a match they would be for a learner. "
+        "Rank the following candidates based on how good a match they would be for the LEARNER"
+        " described below. "
         "Consider: Rating (40% weight), Experience level (30% weight), Demo video quality (30% weight). "
-        "A certificate is a minor bonus but never required.\n\n"
+        "A certificate is a minor bonus but never required. "
+        "Prefer candidates whose skills align with what the learner wants to learn.\n\n"
+        f"LEARNER CONTEXT (this is the specific user requesting matches):\n"
+        f"{json.dumps(learner_context, indent=2)}\n\n"
         "Candidate data:\n"
         f"{json.dumps(candidates_data, indent=2)}\n\n"
         "Return a JSON array ONLY, no markdown, no explanation. Each object must have:\n"
@@ -171,12 +231,28 @@ async def _gemini_rank(candidates_data: list[dict]) -> list[dict]:
     return []
 
 
-async def get_matches_for_user(user_id: str, limit: int = 20) -> list[dict]:
+async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = False) -> list[dict]:
     user = await User.get(user_id)
     if not user:
         return []
 
     current_user_id = str(user.id)
+
+    signature = _matches_signature(user)
+
+    # ── Cache lookup: same results for Dashboard and Discover ──
+    if (
+        not force
+        and user.cached_matches
+        and user.cached_matches_signature == signature
+        and user.cached_matches_updated_at
+    ):
+        updated_at = user.cached_matches_updated_at
+        if updated_at.tzinfo is not None:
+            updated_at = updated_at.astimezone(timezone.utc).replace(tzinfo=None)
+        age = (datetime.utcnow() - updated_at).total_seconds()
+        if age < MATCH_CACHE_TTL_SECONDS:
+            return list(user.cached_matches)[:limit]
 
     # ── Step 1: DB Filter ──
     candidates = await _db_filter(user)
@@ -243,8 +319,17 @@ async def get_matches_for_user(user_id: str, limit: int = 20) -> list[dict]:
     if not candidates_data:
         return []
 
+    # Learner context passed to Gemini so ranking is personalized to the requestor.
+    learner_context = {
+        "user_id": current_user_id,
+        "wants_to_learn": sorted(user.skills_learning),
+        "teaches": sorted(s.skill_name for s in user.skills_teaching),
+        "experience_level": user.experience_level,
+        "interests": user.interests,
+        "location": user.location,
+    }
     # ── Step 2: Gemini Ranking ──
-    gemini_results = await _gemini_rank(candidates_data)
+    gemini_results = await _gemini_rank(candidates_data, learner_context)
 
     if gemini_results:
         user_map = {str(c.id): c for c in candidates}
@@ -263,9 +348,10 @@ async def get_matches_for_user(user_id: str, limit: int = 20) -> list[dict]:
                     "score": r["score"],
                     "reason": r["reason"],
                 })
+        await _cache_matches(user, signature, ranked)
         return ranked[:limit]
 
-    # ── Step 4: Fallback — Local weighted sort ──
+    # ── Step 4: Fallback — Local weighted sort (already skill-filtered candidates) ──
     local_ranked = []
     for c in candidates_data:
         if c["user_id"] == current_user_id:
@@ -286,6 +372,7 @@ async def get_matches_for_user(user_id: str, limit: int = 20) -> list[dict]:
             })
 
     local_ranked.sort(key=lambda x: x["score"], reverse=True)
+    await _cache_matches(user, signature, local_ranked)
     return local_ranked[:limit]
 
 

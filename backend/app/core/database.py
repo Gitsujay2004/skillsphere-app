@@ -12,6 +12,7 @@ from app.models.quiz_result import QuizResult
 from app.models.quiz_cache import QuizCache
 from app.models.live_session import LiveSession
 from app.models.notification import Notification
+from app.models.skill_progress import SkillProgress
 
 _motor_client: AsyncIOMotorClient = None
 _database = None
@@ -35,6 +36,6 @@ async def init_db():
 
     await init_beanie(
         database=_database,
-        document_models=[User, MatchRequest, Session, Review, Chat, Message, QuizResult, QuizCache, LiveSession, Notification],
+        document_models=[User, MatchRequest, Session, Review, Chat, Message, QuizResult, QuizCache, LiveSession, Notification, SkillProgress],
     )
     print(f"[DB] MongoDB connected via Beanie: {settings.mongo_uri}/{settings.mongo_db_name}")

@@ -65,6 +65,8 @@ async def recent_activity(
     ).sort(-Session.updated_at).limit(20).to_list()
 
     for s, role in [(x, "teacher") for x in as_teacher] + [(x, "learner") for x in as_learner]:
+        if str(s.teacher_id) == str(s.learner_id):
+            continue
         other_id = s.learner_id if role == "teacher" else s.teacher_id
         other = await _user_brief(other_id)
         activity.append({
@@ -91,6 +93,8 @@ async def recent_activity(
     live_sessions = live_sessions[:20]
 
     for ls in live_sessions:
+        if str(ls.teacher_id) == str(ls.student_id):
+            continue
         other_id = ls.student_id if ls.teacher_id == uid else ls.teacher_id
         other = await _user_brief(other_id)
         completed = ls.status == "completed"
@@ -118,6 +122,8 @@ async def recent_activity(
     ).sort(-MatchRequest.created_at).limit(20).to_list()
 
     for r in sent:
+        if str(r.from_user_id) == str(r.to_user_id):
+            continue
         other = await _user_brief(r.to_user_id)
         activity.append({
             "id": f"req_out_{r.id}",
@@ -131,6 +137,8 @@ async def recent_activity(
         })
 
     for r in received:
+        if str(r.from_user_id) == str(r.to_user_id):
+            continue
         other = await _user_brief(r.from_user_id)
         activity.append({
             "id": f"req_in_{r.id}",

@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from app.models.user import User
 from app.models.session import Session
-from app.models.chat import Chat
+from app.models.chat import Chat, find_chat_by_pair
 from app.models.review import Review
 from app.core.security import get_current_user
 
@@ -84,18 +84,34 @@ async def session_stats(user: User = Depends(get_current_user)):
         Session.learner_id == user.id,
         Session.status == "completed",
     ).to_list()
+    sessions_as_learner = [s for s in sessions_as_learner if str(s.teacher_id) != str(s.learner_id)]
 
     sessions_as_teacher = await Session.find(
         Session.teacher_id == user.id,
         Session.status == "completed",
     ).to_list()
+    sessions_as_teacher = [s for s in sessions_as_teacher if str(s.teacher_id) != str(s.learner_id)]
 
-    learned_skills = sorted({s.skill for s in sessions_as_learner})
     taught_skills = sorted({s.skill for s in sessions_as_teacher})
 
+    from app.models.skill_progress import SkillProgress
+    acquired = await SkillProgress.find(
+        SkillProgress.user_id == user.id,
+        SkillProgress.status == "completed",
+    ).to_list()
+    acquired_skills = sorted({p.skill_name for p in acquired})
+
+    in_progress = await SkillProgress.find(
+        SkillProgress.user_id == user.id,
+        SkillProgress.status == "in_progress",
+    ).to_list()
+    in_progress_skills = sorted({p.skill_name for p in in_progress})
+
     return {
-        "skills_learned_count": len(learned_skills),
-        "skills_learned": learned_skills,
+        "skills_learned_count": len(acquired_skills),
+        "skills_learned": acquired_skills,
+        "skills_in_progress_count": len(in_progress_skills),
+        "skills_in_progress": in_progress_skills,
         "sessions_completed_as_learner": len(sessions_as_learner),
         "skills_taught_count": len(taught_skills),
         "skills_taught": taught_skills,
@@ -124,8 +140,12 @@ async def session_history(
 
     entries = []
     for s in as_teacher:
+        if str(s.teacher_id) == str(s.learner_id):
+            continue
         entries.append({"session": s, "my_role": "teacher"})
     for s in as_learner:
+        if str(s.teacher_id) == str(s.learner_id):
+            continue
         entries.append({"session": s, "my_role": "learner"})
 
     if role == "teacher":
@@ -202,7 +222,7 @@ async def list_sessions(user: User = Depends(get_current_user)):
     seen = set()
     sessions = []
     for s in as_teacher + as_learner:
-        if s.id not in seen:
+        if s.id not in seen and str(s.teacher_id) != str(s.learner_id):
             seen.add(s.id)
             sessions.append(s)
 
@@ -233,6 +253,10 @@ async def get_session(session_id: str, user: User = Depends(get_current_user)):
     teacher = await User.get(session.teacher_id)
 
     chat = await Chat.find_one(Chat.session_id == session.id)
+    if not chat:
+        # Fall back to the shared conversation for this user pair, so a session
+        # whose per-session chat was merged still links to the right thread.
+        chat = await find_chat_by_pair(session.teacher_id, session.learner_id)
 
     result = await _session_dict(session, user)
     result["other_user"] = {
@@ -365,23 +389,14 @@ async def submit_review(
     )
     await review.insert()
 
-    to_user = await User.get(to_user_id)
-    if to_user:
-        for s in to_user.skills_teaching:
-            if s.skill_name.lower() == session.skill.lower():
-                skill_reviews = await Review.find(
-                    Review.to_user_id == to_user_id,
-                    Review.skill == session.skill,
-                ).to_list()
-                total = sum(r.rating for r in skill_reviews)
-                s.rating_avg = round(total / len(skill_reviews), 2) if skill_reviews else None
-                await to_user.save()
-                break
+    from app.services.rating import recalculate_skill_rating
+    new_avg = await recalculate_skill_rating(to_user_id, session.skill)
 
     return {
         "id": str(review.id),
         "rating": review.rating,
         "skill": review.skill,
+        "rating_avg": new_avg,
         "message": "Review submitted",
     }
 

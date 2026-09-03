@@ -13,8 +13,9 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.core.database import init_db
 from app.core.config import settings
+from app.core.email import mask_email, smtp_configured
 from app.core.gemini import log_available_models
-from app.routes import auth, skills, match, users, chat, sessions, resume, quiz, live_sessions, notifications, activity, oauth_router
+from app.routes import auth, skills, match, users, chat, sessions, resume, quiz, live_sessions, notifications, activity, oauth_router, search
 
 logger = logging.getLogger("skillsphere")
 
@@ -34,6 +35,19 @@ async def lifespan(app: FastAPI):
     else:
         logger.info("[STARTUP] GEMINI_API_KEY loaded — AI features enabled")
         log_available_models()
+
+    if smtp_configured():
+        logger.info(
+            "[EMAIL] SMTP configured: %s, user: %s",
+            settings.smtp_host,
+            mask_email(settings.smtp_username),
+        )
+    else:
+        logger.warning(
+            "[EMAIL] SMTP not configured — OTP emails will be logged to console only. "
+            "Set real SMTP_* values in backend/.env (SMTP_PASSWORD must be the actual "
+            "app password, not the 'replace_with...' placeholder)."
+        )
 
     yield
 
@@ -78,6 +92,8 @@ app.include_router(quiz.router, prefix="/api/resume/quiz", tags=["quiz"])
 app.include_router(live_sessions.router, prefix="/api/live-sessions", tags=["live-sessions"])
 app.include_router(notifications.router, prefix="/api/notifications", tags=["notifications"])
 app.include_router(activity.router, prefix="/api/activity", tags=["activity"])
+app.include_router(search.router, prefix="/api/search", tags=["search"])
+app.include_router(oauth_router, prefix="/api/oauth", tags=["oauth"])
 
 uploads_dir = os.path.join(os.path.dirname(__file__), "..", "uploads")
 app.mount("/api/uploads", StaticFiles(directory=uploads_dir), name="uploads")

@@ -1,7 +1,20 @@
 from datetime import datetime
 from typing import Optional, Literal
+from urllib.parse import urlparse
 from beanie import Document
 from pydantic import BaseModel, Field, field_validator
+
+
+def _validate_social_url(v):
+    """Normalize a social/professional link: empty/None becomes None, otherwise
+    it must be a valid http(s) URL."""
+    if v is None or not str(v).strip():
+        return None
+    value = str(v).strip()
+    parsed = urlparse(value)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("must be a valid URL starting with http:// or https://")
+    return value
 
 
 class AvailabilitySlot(BaseModel):
@@ -61,7 +74,24 @@ class User(Document):
     auth_providers: list[str] = ["email"]
 
     email_verified: bool = False
-    email_verification_token: Optional[str] = None
+
+    # Email OTP verification — a 6-digit code with an expiry timestamp, plus
+    # the time it was last sent (used to enforce the resend cooldown).
+    email_otp: Optional[str] = None
+    otp_expires_at: Optional[datetime] = None
+    otp_last_sent_at: Optional[datetime] = None
+
+    # Password reset — a 6-digit OTP with an expiry timestamp, plus the time
+    # it was last sent (used to enforce the resend cooldown).
+    password_reset_otp: Optional[str] = None
+    password_reset_expires_at: Optional[datetime] = None
+    password_reset_otp_last_sent_at: Optional[datetime] = None
+
+    # Password reset step 2 — after the OTP is verified we issue a short-lived
+    # verification token that authorizes the actual password change. Only its
+    # SHA-256 hash is stored (never the raw value), plus its own expiry.
+    password_reset_verification_token: Optional[str] = None
+    password_reset_token_expires_at: Optional[datetime] = None
 
     profile_photo: Optional[str] = None
     bio: str = ""
@@ -69,6 +99,12 @@ class User(Document):
     experience_level: Literal["Beginner", "Intermediate", "Expert"] = "Beginner"
     education_details: list[EducationEntry] = []
     interests: list[str] = []
+
+    # Professional / social links (all optional; validated as URLs when set)
+    github_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
+    portfolio_url: Optional[str] = None
+
     timezone: str = ""
     availability: list[AvailabilitySlot] = []
 
@@ -86,6 +122,10 @@ class User(Document):
 
     cached_recommendations: Optional[dict] = None
     recommendations_updated_at: Optional[datetime] = None
+
+    cached_matches: Optional[list] = None
+    cached_matches_updated_at: Optional[datetime] = None
+    cached_matches_signature: Optional[str] = None
 
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)
@@ -122,3 +162,8 @@ class User(Document):
     @classmethod
     def coerce_availability(cls, v):
         return v if v is not None else []
+
+    @field_validator("github_url", "linkedin_url", "portfolio_url", mode="before")
+    @classmethod
+    def validate_social_urls(cls, v):
+        return _validate_social_url(v)

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from typing import Literal
 from beanie.operators import In
@@ -14,6 +14,51 @@ from app.services.matching import get_matches_for_user
 router = APIRouter()
 
 
+async def find_accepted_connection(learner_id, teacher_id, skill: str):
+    """Single source of truth: do ``learner_id`` and ``teacher_id`` have an
+    accepted match request for ``skill``?
+
+    This is the same relationship the profile page's "Connected!" status shows
+    (an accepted request where ``from_user_id`` == learner and ``to_user_id`` ==
+    teacher), implemented robustly:
+
+    - IDs are matched in BOTH their BSON ObjectId form and their plain hex-string
+      form, because this database has records (seed/test/migrated) whose id
+      fields were persisted as hex strings — those silently miss an ObjectId-only
+      query (see ``live_sessions._find_user_live_sessions``).
+    - The skill is compared tolerantly (case/spelling) via ``_skills_match``, the
+      same matcher the skills page uses, so the teacher's listing spelling need
+      not byte-match the request's stored skill string.
+
+    Returns the raw match_requests document or None.
+    """
+    from bson import ObjectId
+
+    from app.routes.skills import _skills_match
+
+    def _oid(value):
+        try:
+            return ObjectId(value)
+        except Exception:
+            return None
+
+    collection = MatchRequest.get_motor_collection()
+    learner_oid = _oid(learner_id)
+    teacher_oid = _oid(teacher_id)
+
+    docs = [
+        doc async for doc in collection.find({
+            "status": "accepted",
+            "to_user_id": {"$in": [teacher_oid, teacher_id]} if teacher_oid else teacher_id,
+            "from_user_id": {"$in": [learner_oid, learner_id]} if learner_oid else learner_id,
+        })
+    ]
+    for doc in docs:
+        if _skills_match(skill, doc.get("skill") or ""):
+            return doc
+    return None
+
+
 class RequestBody(BaseModel):
     to_user_id: str
     skill: str
@@ -22,6 +67,7 @@ class RequestBody(BaseModel):
 @router.get("")
 async def find_matches(
     limit: int = 20,
+    force: bool = Query(False),
     user: User = Depends(get_current_user),
 ):
     if not user.skills_learning and not user.skills_teaching:
@@ -30,7 +76,7 @@ async def find_matches(
             detail="Add at least one skill to teach or learn before finding matches",
         )
 
-    matches = await get_matches_for_user(str(user.id), limit=min(limit, 50))
+    matches = await get_matches_for_user(str(user.id), limit=min(limit, 50), force=force)
 
     return {
         "matches": matches,
@@ -109,6 +155,12 @@ async def get_requests(
 
         results = []
         for r in requests:
+            # Never surface a self-referencing request (from_user == to_user).
+            # Such records are invalid and were historically created before the
+            # self-request guard existed; showing them makes a user appear as
+            # their own student/teacher/connection.
+            if str(r.from_user_id) == str(r.to_user_id):
+                continue
             try:
                 from_user = await User.get(str(r.from_user_id))
             except Exception:

@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from app.models.user import User
 from app.models.live_session import LiveSession
-from app.models.match_request import MatchRequest
+from app.models.review import Review
 from app.core.security import get_current_user
 from app.core.database import get_gridfs_bucket
 
@@ -43,6 +43,11 @@ class ScheduleBody(BaseModel):
 
 class UpdateStatusBody(BaseModel):
     status: Literal["live", "completed", "cancelled"]
+
+
+class LiveReviewBody(BaseModel):
+    rating: int
+    feedback_text: str = ""
 
 
 # ── helpers ───────────────────────────────────────────────────────
@@ -77,7 +82,13 @@ async def _find_user_live_sessions(user_id, filter_=None):
     }
     if filter_:
         query = {"$and": [query, filter_]}
-    return [doc async for doc in collection.find(query)]
+    docs = [doc async for doc in collection.find(query)]
+    # Drop invalid self-referencing sessions (teacher_id == student_id) so a
+    # user never appears as their own teacher/student in any session list.
+    return [
+        doc for doc in docs
+        if str(doc.get("teacher_id")) != str(doc.get("student_id"))
+    ]
 
 
 def _decode_live_session(doc: dict) -> Optional[LiveSession]:
@@ -156,12 +167,25 @@ async def _finalize_live_session(ls: LiveSession) -> None:
 
     ls.status = "completed"
     ls.recording_status = "idle"
+    ls.ended_at = now
     ls.updated_at = now
     await ls.save()
 
+    # learning progress: count the session toward the student's skill progress
+    try:
+        from app.services.skill_progress import increment_progress
+        await increment_progress(ls.student_id, ls.skill)
+    except Exception:
+        logger.exception("Failed to increment skill progress for student %s on skill %s", ls.student_id, ls.skill)
 
-def _live_session_dict(ls: LiveSession, user: User) -> dict:
+
+async def _live_session_dict(ls: LiveSession, user: User) -> dict:
     is_teacher = user.id == ls.teacher_id
+
+    existing_review = await Review.find_one(
+        Review.session_id == ls.id,
+        Review.from_user_id == user.id,
+    )
 
     enriched_attendance = []
     for a in ls.attendance:
@@ -189,8 +213,14 @@ def _live_session_dict(ls: LiveSession, user: User) -> dict:
         "recording_status": ls.recording_status,
         "has_recording": bool(ls.recording_file_id),
         "has_notes": bool(ls.ai_notes),
+        "ended_at": _ensure_utc_naive(ls.ended_at).isoformat() + "Z" if ls.ended_at else None,
         "my_role": "teacher" if is_teacher else "student",
         "attendance": enriched_attendance,
+        "has_reviewed": existing_review is not None,
+        "my_review": {
+            "rating": existing_review.rating,
+            "feedback_text": existing_review.feedback_text,
+        } if existing_review else None,
         "chat_count": ls.chat_count,
         "whiteboard_actions": ls.whiteboard_actions,
         "engagement_score": ls.engagement_score,
@@ -217,7 +247,7 @@ async def list_live_sessions(user: User = Depends(get_current_user)):
     for ls in sessions:
         other_id = ls.student_id if user.id == ls.teacher_id else ls.teacher_id
         other = await User.get(other_id)
-        entry = _live_session_dict(ls, user)
+        entry = await _live_session_dict(ls, user)
         entry["other_user"] = {
             "id": str(other.id) if other else str(other_id),
             "name": other.name if other else "Unknown",
@@ -250,7 +280,7 @@ async def upcoming_live_sessions(user: User = Depends(get_current_user)):
     for ls in sessions:
         other_id = ls.student_id if user.id == ls.teacher_id else ls.teacher_id
         other = await User.get(other_id)
-        entry = _live_session_dict(ls, user)
+        entry = await _live_session_dict(ls, user)
         entry["other_user"] = {
             "id": str(other.id) if other else str(other_id),
             "name": other.name if other else "Unknown",
@@ -268,7 +298,7 @@ async def get_live_session(live_session_id: str, user: User = Depends(get_curren
     other_id = ls.student_id if user.id == ls.teacher_id else ls.teacher_id
     other = await User.get(other_id)
 
-    result = _live_session_dict(ls, user)
+    result = await _live_session_dict(ls, user)
     result["other_user"] = {
         "id": str(other.id) if other else str(other_id),
         "name": other.name if other else "Unknown",
@@ -287,10 +317,21 @@ async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_cur
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
+    if str(body.student_id) == str(user.id):
+        raise HTTPException(status_code=400, detail="Cannot schedule a session with yourself")
+
     # verify there's an accepted match request between them for this skill
-    match_req = await MatchRequest.find_one(
-        MatchRequest.skill == body.skill,
-        MatchRequest.status == "accepted",
+    # Reuses the single source of truth for "is this pair connected" (the same
+    # relationship the profile page's "Connected!" status shows), matching the
+    # record the way get_user_profile does (ObjectId-to-ObjectId, both orientations
+    # of id storage handled) plus a tolerant skill comparison. Previously this
+    # endpoint reimplemented the check with a plain-string student_id comparison,
+    # which never matched an ObjectId-stored field and always raised.
+    from app.routes.match import find_accepted_connection
+    match_req = await find_accepted_connection(
+        learner_id=body.student_id,
+        teacher_id=user.id,
+        skill=body.skill,
     )
     if not match_req:
         raise HTTPException(status_code=400, detail="No accepted match request found for this skill between you and this student")
@@ -327,7 +368,7 @@ async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_cur
     )
     await notif.insert()
 
-    return _live_session_dict(ls, user)
+    return await _live_session_dict(ls, user)
 
 
 @router.put("/{live_session_id}/status")
@@ -344,6 +385,8 @@ async def update_live_session_status(
     room_id = ls.room_id or str(ls.id)
 
     if body.status == "live":
+        if ls.status in ("completed", "cancelled", "expired"):
+            raise HTTPException(status_code=409, detail="This session has already ended and cannot be restarted")
         ls.status = "live"
         ls.recording_status = "recording"
         ls.updated_at = datetime.utcnow()
@@ -352,8 +395,13 @@ async def update_live_session_status(
         await classroom_manager.broadcast(room_id, {"type": "recording_status", "recording_status": "recording"})
     elif body.status == "completed":
         await _finalize_live_session(ls)
-        await classroom_manager.broadcast(room_id, {"type": "class_ended", "from": str(user.id)})
-        await classroom_manager.broadcast(room_id, {"type": "recording_status", "recording_status": "idle"})
+        # Terminate the WebRTC room: notify the other participant and close their
+        # signaling socket, and retire the room_id from the manager.
+        await _close_classroom_room(
+            room_id,
+            message="The teacher has ended this class.",
+            exclude=str(user.id),
+        )
     else:
         ls.status = body.status
         ls.updated_at = datetime.utcnow()
@@ -371,7 +419,57 @@ async def update_live_session_status(
     )
     await notif.insert()
 
-    return _live_session_dict(ls, user)
+    return await _live_session_dict(ls, user)
+
+
+@router.post("/{live_session_id}/review", status_code=201)
+async def submit_live_session_review(
+    live_session_id: str,
+    body: LiveReviewBody,
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+
+    # Only the student who attended can rate the teacher — never the teacher
+    # rating themselves.
+    if user.id != ls.student_id:
+        raise HTTPException(status_code=403, detail="Only the student can rate a live session")
+
+    if _compute_effective_status(ls) != "completed":
+        raise HTTPException(status_code=400, detail="Can only review completed sessions")
+
+    existing = await Review.find_one(
+        Review.session_id == ls.id,
+        Review.from_user_id == user.id,
+    )
+    if existing:
+        raise HTTPException(status_code=400, detail="You have already reviewed this session")
+
+    if body.rating < 1 or body.rating > 5:
+        raise HTTPException(status_code=400, detail="Rating must be between 1 and 5")
+
+    review = Review(
+        session_id=ls.id,
+        from_user_id=user.id,
+        to_user_id=ls.teacher_id,
+        skill=ls.skill,
+        rating=body.rating,
+        feedback_text=body.feedback_text,
+    )
+    await review.insert()
+
+    # Keep the teacher's rating_avg for this ONE skill in sync — this is the
+    # value the AI matching pipeline reads as the 40%-weight "rating" input.
+    from app.services.rating import recalculate_skill_rating
+    new_avg = await recalculate_skill_rating(ls.teacher_id, ls.skill)
+
+    return {
+        "id": str(review.id),
+        "rating": review.rating,
+        "skill": review.skill,
+        "rating_avg": new_avg,
+        "message": "Review submitted",
+    }
 
 
 # ── Recording upload (GridFS) ───────────────────────────────────
@@ -403,7 +501,7 @@ async def upload_live_session_recording(
     ls.updated_at = datetime.utcnow()
     await ls.save()
 
-    return _live_session_dict(ls, user)
+    return await _live_session_dict(ls, user)
 
 
 # ── AI Session Notes ─────────────────────────────────────────────
@@ -427,11 +525,9 @@ async def get_session_notes(
 async def generate_session_notes(
     live_session_id: str,
     user: User = Depends(get_current_user),
+    tz_offset_minutes: int = Query(0),
 ):
     ls = await _require_participant(live_session_id, user)
-
-    if not ls.recording_file_id:
-        raise HTTPException(status_code=400, detail="No recording available for this session")
 
     if ls.ai_notes:
         try:
@@ -443,7 +539,7 @@ async def generate_session_notes(
     from app.services.session_notes import generate_session_notes as _generate
 
     try:
-        notes = await _generate(ls)
+        notes = await _generate(ls, tz_offset_minutes)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
@@ -465,22 +561,36 @@ async def generate_session_notes(
 async def download_notes_pdf(
     live_session_id: str,
     user: User = Depends(get_current_user),
+    tz_offset_minutes: int = Query(0),
 ):
     ls = await _require_participant(live_session_id, user)
 
-    if not ls.ai_notes:
-        logger.info("Session %s: notes PDF requested but ai_notes is empty", live_session_id)
-        raise HTTPException(status_code=404, detail="No notes available for this session")
+    # A PDF is always produced for a session. The base block (skill title,
+    # teacher, student, date, duration) is built directly from the session
+    # record, and richer AI-generated notes are layered on top ONLY if they
+    # were actually saved. Missing or corrupted ai_notes never blocks the
+    # download. Date/time are always recomputed from the (UTC) scheduled time
+    # in the downloader's local timezone so the PDF matches the Live Sessions
+    # page; the saved date/time strings are never allowed to override them.
+    from app.services.session_notes import basic_session_notes, generate_notes_pdf, real_session_summary
 
-    try:
-        notes = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
-        if not isinstance(notes, dict):
-            raise ValueError("ai_notes parsed to non-dict")
-    except Exception:
-        logger.exception("Session %s: ai_notes is corrupted JSON or not a dict", live_session_id)
-        raise HTTPException(status_code=500, detail="Corrupted notes data")
+    notes = await basic_session_notes(ls, tz_offset_minutes)
 
-    from app.services.session_notes import generate_notes_pdf
+    if ls.ai_notes:
+        try:
+            parsed = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
+            if isinstance(parsed, dict):
+                notes = {**notes, **{k: v for k, v in parsed.items() if k not in ("date", "time")}}
+            else:
+                raise ValueError("ai_notes parsed to non-dict")
+        except Exception:
+            logger.exception("Session %s: ai_notes corrupted, falling back to basic notes", live_session_id)
+    else:
+        # No saved notes: describe the session from whatever was actually
+        # logged (attendance, chat, whiteboard) — never a templated fill-in.
+        summary = await real_session_summary(ls)
+        if summary:
+            notes["description"] = summary
 
     try:
         pdf_bytes = generate_notes_pdf(notes, ls.skill)
@@ -543,6 +653,29 @@ class ClassroomManager:
 classroom_manager = ClassroomManager()
 
 
+async def _close_classroom_room(room_id: str, message: str, exclude: str = None):
+    """Forcefully terminate a WebRTC classroom.
+
+    Sends ``class_ended`` (with a user-facing message) to every participant still
+    connected in the room and then closes their WebSocket signaling channel, so a
+    completed session's room is fully torn down — no peer can linger in a broken
+    classroom and the room_id is retired from the manager (it can never be joined
+    again for another session).
+    """
+    room = classroom_manager.rooms.get(room_id)
+    if not room:
+        return
+    for uid, ws in list(room.items()):
+        if uid == exclude:
+            continue
+        try:
+            await ws.send_json({"type": "class_ended", "from": exclude, "message": message})
+            await ws.close(code=4000, reason="Class ended")
+        except Exception:
+            pass
+    classroom_manager.rooms.pop(room_id, None)
+
+
 @router.websocket("/ws/{live_session_id}/classroom")
 async def classroom_ws(websocket: WebSocket, live_session_id: str):
     token = websocket.query_params.get("token")
@@ -572,6 +705,10 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
     ls = await LiveSession.get(live_session_id)
     if not ls or user.id not in (ls.teacher_id, ls.student_id):
         await websocket.close(code=4003, reason="Not authorized")
+        return
+
+    if ls.status in ("completed", "cancelled", "expired"):
+        await websocket.close(code=4004, reason="This session has already ended")
         return
 
     room_id = ls.room_id or str(ls.id)
@@ -665,6 +802,7 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                     "from_name": user.name,
                     "message": data.get("message", ""),
                     "timestamp": datetime.utcnow().isoformat(),
+                    "client_id": data.get("client_id"),
                 }
                 await classroom_manager.broadcast(room_id, chat_msg)
 
@@ -681,6 +819,14 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                     ls.transcript = ls.transcript[-400:]
                 await ls.save()
 
+            # ── screen share state ──
+            elif msg_type == "screen_share":
+                await classroom_manager.broadcast(room_id, {
+                    "type": "screen_share",
+                    "from": user_id,
+                    "active": bool(data.get("active", True)),
+                }, exclude=user_id)
+
             # ── raise hand ──
             elif msg_type == "raise_hand":
                 await classroom_manager.broadcast(room_id, {
@@ -692,7 +838,7 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
 
             # ── class control (teacher only) ──
             elif msg_type == "start_class":
-                if is_teacher:
+                if is_teacher and ls.status not in ("completed", "cancelled", "expired"):
                     ls.status = "live"
                     ls.recording_status = "recording"
                     ls.updated_at = datetime.utcnow()
@@ -709,14 +855,11 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
             elif msg_type == "end_class":
                 if is_teacher:
                     await _finalize_live_session(ls)
-                    await classroom_manager.broadcast(room_id, {
-                        "type": "class_ended",
-                        "from": user_id,
-                    })
-                    await classroom_manager.broadcast(room_id, {
-                        "type": "recording_status",
-                        "recording_status": "idle",
-                    })
+                    await _close_classroom_room(
+                        room_id,
+                        message="The teacher has ended this class.",
+                        exclude=user_id,
+                    )
 
     except WebSocketDisconnect:
         # finalize attendance for this user

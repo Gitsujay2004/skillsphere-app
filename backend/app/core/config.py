@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -24,6 +25,20 @@ class Settings(BaseSettings):
 
     # Frontend origin — OAuth callbacks redirect the browser here with the JWT.
     frontend_url: str = "http://localhost:5173"
+
+    # SMTP email delivery — leave user/password empty to fall back to
+    # console logging of emails (dev mode). Accepts either SMTP_USER or
+    # SMTP_USERNAME, and SMTP_FROM or SMTP_FROM_EMAIL, in backend/.env.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = Field(
+        default="", validation_alias=AliasChoices("SMTP_USER", "SMTP_USERNAME")
+    )
+    smtp_password: str = ""
+    smtp_from_email: str = Field(
+        default="", validation_alias=AliasChoices("SMTP_FROM", "SMTP_FROM_EMAIL")
+    )
+    smtp_from_name: str = "SkillSphere"
 
     port: int = 8000
 

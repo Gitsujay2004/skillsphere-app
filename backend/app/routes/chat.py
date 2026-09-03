@@ -12,7 +12,7 @@ from pydantic import BaseModel
 
 from app.models.user import User
 from app.models.session import Session
-from app.models.chat import Chat, Message
+from app.models.chat import Chat, Message, find_chat_by_pair
 from app.models.notification import Notification
 from app.core.security import get_current_user
 
@@ -76,6 +76,11 @@ async def _require_session_participant(session_id: str, user: User) -> Session:
     return session
 
 
+def _other_participant(chat: Chat, uid) -> Optional[any]:
+    """The chat participant who is not ``uid``, or None for a corrupt self-chat."""
+    return next((p for p in chat.participants if str(p) != str(uid)), None)
+
+
 # ── REST: list / get / create ─────────────────────────────────────
 
 @router.get("")
@@ -85,7 +90,9 @@ async def list_chats(user: User = Depends(get_current_user)):
 
     results = []
     for chat in chats:
-        other_id = next(p for p in chat.participants if p != uid)
+        other_id = _other_participant(chat, uid)
+        if other_id is None:
+            continue  # corrupt self-chat — never show it as a conversation
         other = await User.get(other_id)
         results.append({
             "id": str(chat.id),
@@ -96,6 +103,7 @@ async def list_chats(user: User = Depends(get_current_user)):
                 "profile_photo": other.profile_photo if other else None,
             },
             "skill": chat.skill,
+            "skills": chat.skills or ([chat.skill] if chat.skill else []),
             "last_message": _preview_text(chat.last_message_type, chat.last_message),
             "last_message_type": chat.last_message_type,
             "last_message_at": _utc_iso(chat.last_message_at),
@@ -129,8 +137,8 @@ async def get_chat_messages(
     messages = await Message.find(*query).sort(-Message.created_at).limit(limit).to_list()
     messages.reverse()
 
-    other_id = next(p for p in chat.participants if p != user.id)
-    other = await User.get(other_id)
+    other_id = _other_participant(chat, user.id)
+    other = await User.get(other_id) if other_id is not None else None
 
     session = None
     if chat.session_id:
@@ -140,11 +148,12 @@ async def get_chat_messages(
         "chat_id": str(chat.id),
         "session_id": str(chat.session_id) if chat.session_id else None,
         "other_user": {
-            "id": str(other.id) if other else str(other_id),
+            "id": str(other.id) if other else (str(other_id) if other_id is not None else ""),
             "name": other.name if other else "Unknown",
             "profile_photo": other.profile_photo if other else None,
         },
         "skill": chat.skill,
+        "skills": chat.skills or ([chat.skill] if chat.skill else []),
         "session": {
             "id": str(session.id),
             "status": session.status,
@@ -165,14 +174,28 @@ async def create_chat(body: dict, user: User = Depends(get_current_user)):
     uid = user.id
     other_id = session.learner_id if uid == session.teacher_id else session.teacher_id
 
-    existing = await Chat.find_one(Chat.session_id == session.id)
+    if str(other_id) == str(uid):
+        raise HTTPException(status_code=400, detail="Cannot create a chat with yourself")
+
+    # One conversation per user pair — reuse it if these two already have a
+    # thread (even if it was created for a different skill/session).
+    existing = await find_chat_by_pair(uid, other_id)
     if existing:
+        if existing.session_id != session.id:
+            existing.session_id = session.id
+        if session.skill and session.skill not in existing.skills:
+            existing.skills.append(session.skill)
+        if not existing.skill and session.skill:
+            existing.skill = session.skill
+        existing.updated_at = datetime.utcnow()
+        await existing.save()
         return {"id": str(existing.id), "message": "Chat already exists"}
 
     chat = Chat(
         participants=[uid, other_id],
         session_id=session.id,
         skill=session.skill,
+        skills=[session.skill] if session.skill else [],
         unread_counts={str(uid): 0, str(other_id): 0},
     )
     await chat.insert()
@@ -227,11 +250,13 @@ async def upload_chat_file(
     chat.last_message_at = msg.created_at
     chat.last_sender_id = user.id
 
-    other_id = next(p for p in chat.participants if p != user.id)
-    chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
+    other_id = _other_participant(chat, user.id)
+    if other_id is not None:
+        chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
     await chat.save()
 
-    await _notify_new_message(chat, other_id, user.name)
+    if other_id is not None:
+        await _notify_new_message(chat, other_id, user.name)
 
     broadcast_payload = {
         "type": "message",
@@ -286,8 +311,9 @@ async def update_notes(chat_id: str, body: dict, user: User = Depends(get_curren
     chat.last_message_at = msg.created_at
     chat.last_sender_id = user.id
 
-    other_id = next(p for p in chat.participants if p != user.id)
-    chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
+    other_id = _other_participant(chat, user.id)
+    if other_id is not None:
+        chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
     await chat.save()
 
     broadcast_payload = {
@@ -479,11 +505,13 @@ async def chat_ws(websocket: WebSocket, chat_id: str):
                 chat.last_message_at = msg.created_at
                 chat.last_sender_id = user.id
 
-                other_id = next(p for p in chat.participants if p != user.id)
-                chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
+                other_id = _other_participant(chat, user.id)
+                if other_id is not None:
+                    chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
                 await chat.save()
 
-                await _notify_new_message(chat, other_id, user.name)
+                if other_id is not None:
+                    await _notify_new_message(chat, other_id, user.name)
 
                 await manager.broadcast(chat_id, {
                     "type": "message",
@@ -531,8 +559,9 @@ async def chat_ws(websocket: WebSocket, chat_id: str):
                 chat.last_message_at = msg.created_at
                 chat.last_sender_id = user.id
 
-                other_id = next(p for p in chat.participants if p != user.id)
-                chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
+                other_id = _other_participant(chat, user.id)
+                if other_id is not None:
+                    chat.unread_counts[str(other_id)] = chat.unread_counts.get(str(other_id), 0) + 1
                 await chat.save()
 
                 await manager.broadcast(chat_id, {

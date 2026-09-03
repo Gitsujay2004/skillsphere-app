@@ -135,9 +135,9 @@ async def get_user_profile(
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
 
-    reviews = await Review.find(Review.to_user_id == target.id).limit(20).to_list()
+    all_reviews = await Review.find(Review.to_user_id == target.id).to_list()
     review_list = []
-    for r in reviews:
+    for r in all_reviews[:20]:
         from_user = await User.get(r.from_user_id)
         review_list.append({
             "from_user_name": from_user.name if from_user else "Unknown",
@@ -147,6 +147,19 @@ async def get_user_profile(
             "feedback_text": r.feedback_text,
             "created_at": r.created_at.isoformat(),
         })
+
+    # Accurate per-skill review counts (computed over ALL reviews, not just the
+    # 20 shown in review_list) so the profile UI can display "4.5 (12 reviews)".
+    skill_review_counts = {}
+    for r in all_reviews:
+        key = (r.skill or "").lower()
+        skill_review_counts[key] = skill_review_counts.get(key, 0) + 1
+
+    skills_teaching = []
+    for s in target.skills_teaching:
+        ser = _serialize_skill(s)
+        ser["review_count"] = skill_review_counts.get(s.skill_name.lower(), 0)
+        skills_teaching.append(ser)
 
     existing_request = await MatchRequest.find_one(
         MatchRequest.from_user_id == current_user.id,
@@ -166,6 +179,9 @@ async def get_user_profile(
         "profile_photo": target.profile_photo,
         "bio": target.bio,
         "location": target.location,
+        "github_url": target.github_url,
+        "linkedin_url": target.linkedin_url,
+        "portfolio_url": target.portfolio_url,
         "experience_level": target.experience_level,
         "education_details": [
             {
@@ -185,7 +201,7 @@ async def get_user_profile(
             if target.settings.show_availability
             else []
         ),
-        "skills_teaching": [_serialize_skill(s) for s in target.skills_teaching],
+        "skills_teaching": skills_teaching,
         "skills_learning": target.skills_learning,
         "reviews": review_list,
         "request_status": existing_request.status if existing_request else None,

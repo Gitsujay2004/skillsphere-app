@@ -8,6 +8,9 @@ class Chat(Document):
     participants: list[PydanticObjectId]
     session_id: Optional[PydanticObjectId] = None
     skill: str = ""
+    # All skills connecting this pair of users (one thread per user pair,
+    # regardless of how many match/connection records exist between them).
+    skills: list[str] = []
 
     last_message: str = ""
     last_message_type: str = "text"
@@ -22,6 +25,22 @@ class Chat(Document):
     class Settings:
         name = "chats"
         indexes = ["participants", "session_id", "last_message_at"]
+
+
+async def find_chat_by_pair(
+    a: PydanticObjectId,
+    b: PydanticObjectId,
+) -> Optional["Chat"]:
+    """Find the single conversation shared by users ``a`` and ``b``.
+
+    Conversations are keyed by the unique pair of user ids (not by skill or
+    session), so any number of accepted matches between the same two people
+    must resolve to one shared thread.
+    """
+    chats = await Chat.find(
+        {"participants": {"$all": [a, b], "$size": 2}}
+    ).sort(+Chat.created_at).to_list()
+    return chats[0] if chats else None
 
 
 class Message(Document):

@@ -15,6 +15,7 @@ class LiveSession(Document):
 
     status: Literal["scheduled", "live", "completed", "cancelled", "expired"] = "scheduled"
     room_id: Optional[str] = None  # unique room identifier for WebSocket
+    ended_at: Optional[datetime] = None  # when the session was fully ended
 
     # recording
     recording_status: Literal["idle", "recording"] = "idle"
