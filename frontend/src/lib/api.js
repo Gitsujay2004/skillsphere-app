@@ -35,7 +35,9 @@ async function request(method, path, body) {
 
   if (!res.ok) {
     const message = data.detail || data.message || "Request failed";
-    throw new Error(typeof message === "string" ? message : JSON.stringify(message));
+    const err = new Error(typeof message === "string" ? message : JSON.stringify(message));
+    if (typeof data.error === "string") err.code = data.error;
+    throw err;
   }
 
   return data;
@@ -75,7 +77,17 @@ export const api = {
   // Auth
   register: (body) => request("POST", "/auth/register", body),
   login: (body) => request("POST", "/auth/login", body),
-  verifyEmail: (token) => request("GET", `/auth/verify-email/${encodeURIComponent(token)}`),
+  verifyOtp: (email, otp) => request("POST", "/auth/verify-otp", { email, otp }),
+  resendOtp: (email) => request("POST", "/auth/resend-otp", { email }),
+  forgotPassword: (email) => request("POST", "/auth/forgot-password", { email }),
+  verifyResetOtp: (email, otp) => request("POST", "/auth/verify-reset-otp", { email, otp }),
+  resetPassword: (email, verificationToken, newPassword) =>
+    request("POST", "/auth/reset-password", {
+      email,
+      verification_token: verificationToken,
+      new_password: newPassword,
+    }),
+  resendResetOtp: (email) => request("POST", "/auth/resend-reset-otp", { email }),
   getProfile: () => request("GET", "/auth/me"),
   updateProfile: (body) => request("PUT", "/auth/me", body),
 
@@ -94,10 +106,15 @@ export const api = {
     return uploadRequest("POST", "/skills/learn", fd);
   },
   removeLearningSkill: (skillName) =>
-    request("DELETE", `/skills/learn/${encodeURIComponent(skillName)}`),
+    request("DELETE", `/skills/learn?skill_name=${encodeURIComponent(skillName)}`),
+  cancelLearningSkill: (skillName, reason) =>
+    request("POST", "/skills/learn/cancel", { skill_name: skillName, reason }),
+  acquireLearningSkill: (skillName) =>
+    request("POST", `/skills/learn/${encodeURIComponent(skillName)}/acquire`),
 
   // Match
-  findMatches: (limit = 20) => request("GET", `/match?limit=${limit}`),
+  findMatches: (limit = 20, force = false) =>
+    request("GET", `/match?limit=${limit}${force ? "&force=true" : ""}`),
   sendRequest: (toUserId, skill) =>
     request("POST", "/match/request", { to_user_id: toUserId, skill }),
   getRequests: (status = "all") =>
@@ -111,6 +128,7 @@ export const api = {
 
   // Users
   getUserProfile: (userId) => request("GET", `/users/${userId}`),
+  globalSearch: (q) => request("GET", `/search?q=${encodeURIComponent(q)}`),
   browseUsers: (params = {}) => {
     const qs = new URLSearchParams();
     if (params.learn) qs.set("learn", params.learn);
@@ -199,6 +217,8 @@ export const api = {
   scheduleLiveSession: (body) => request("POST", "/live-sessions", body),
   updateLiveSessionStatus: (id, status) =>
     request("PUT", `/live-sessions/${id}/status`, { status }),
+  submitLiveSessionReview: (id, rating, feedback_text) =>
+    request("POST", `/live-sessions/${id}/review`, { rating, feedback_text }),
   classroomWsUrl: (liveSessionId, token) => {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     return `${protocol}//${window.location.host}/api/live-sessions/ws/${liveSessionId}/classroom?token=${token}`;
@@ -210,14 +230,15 @@ export const api = {
 
   // Session Notes
   generateSessionNotes: (liveSessionId) =>
-    request("POST", `/live-sessions/${liveSessionId}/notes/generate`),
+    request("POST", `/live-sessions/${liveSessionId}/notes/generate?tz_offset_minutes=${new Date().getTimezoneOffset()}`),
   getSessionNotes: (liveSessionId) =>
     request("GET", `/live-sessions/${liveSessionId}/notes`),
   notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
   downloadSessionNotesPdf: async (liveSessionId) => {
-    const res = await fetch(api.notesPdfUrl(liveSessionId), {
-      headers: { ...authHeaders() },
-    });
+    const res = await fetch(
+      `${api.notesPdfUrl(liveSessionId)}?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
+      { headers: { ...authHeaders() } }
+    );
     if (!res.ok) {
       let detail;
       try {

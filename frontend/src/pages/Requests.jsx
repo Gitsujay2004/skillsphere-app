@@ -30,7 +30,7 @@ export default function Requests() {
       console.log("[Requests] Loading", tab, "requests...");
       const data = await api.getRequests(tab);
       console.log("[Requests] Got", data.requests?.length, "requests:", data.requests);
-      setRequests(data.requests || []);
+      setRequests((data.requests || []).filter((r) => r.from_user_id !== r.to_user_id));
     } catch (err) {
       console.error("[Requests] Failed to load:", err);
       setError(err.message);
@@ -109,7 +109,7 @@ export default function Requests() {
               : { name: r.to_user_name, photo: r.to_user_photo, id: r.to_user_id };
 
             return (
-              <Card key={r.id} className="p-4 flex items-center justify-between shadow-premium hover:shadow-premium-hover transition-all duration-200">
+              <Card key={r.id} className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 shadow-premium hover:shadow-premium-hover transition-all duration-200">
                 <div className="flex items-center gap-3 min-w-0">
                   <Link to={`/profile/${otherUser.id}`}>
                     <Avatar src={otherUser.photo} name={otherUser.name} size="md" />
@@ -126,7 +126,7 @@ export default function Requests() {
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3 flex-shrink-0">
+                <div className="flex items-center gap-3 flex-shrink-0 flex-wrap">
                   <StatusBadge status={r.status} />
 
                   {tab === "incoming" && r.status === "pending" && (

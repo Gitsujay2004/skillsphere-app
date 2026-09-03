@@ -2,6 +2,7 @@ import { useEffect } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext.jsx";
 import Navbar from "./components/Navbar.jsx";
+import AuthHeader from "./components/AuthHeader.jsx";
 import ProtectedRoute from "./components/ProtectedRoute.jsx";
 import ProtectedLayout from "./components/ProtectedLayout.jsx";
 import Home from "./pages/Home.jsx";
@@ -9,6 +10,7 @@ import Register from "./pages/Register.jsx";
 import Login from "./pages/Login.jsx";
 import VerifyEmail from "./pages/VerifyEmail.jsx";
 import CompleteProfile from "./pages/CompleteProfile.jsx";
+import ForgotPassword from "./pages/ForgotPassword.jsx";
 import Dashboard from "./pages/Dashboard.jsx";
 import Skills from "./pages/Skills.jsx";
 import Discover from "./pages/Discover.jsx";
@@ -26,6 +28,7 @@ import LiveClassroom from "./pages/LiveClassroom.jsx";
 import SessionNotes from "./pages/SessionNotes.jsx";
 import LiveSessions from "./pages/LiveSessions.jsx";
 import ErrorBoundary from "./components/ErrorBoundary.jsx";
+import OAuthCallback from "./components/OAuthCallback.jsx";
 
 function ThemeManager() {
   const { user } = useAuth();
@@ -59,12 +62,15 @@ export default function App() {
     <AuthProvider>
       <ThemeManager />
       <Routes>
-        {/* Public routes: top navbar */}
+        {/* Public routes: top navbar (auth pages use their own split-screen shell) */}
         <Route path="/" element={<div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><Navbar /><Home /></div>} />
-        <Route path="/register" element={<PublicRoute><div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><Navbar /><Register /></div></PublicRoute>} />
-        <Route path="/login" element={<PublicRoute><div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><Navbar /><Login /></div></PublicRoute>} />
-        <Route path="/verify-email" element={<div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><Navbar /><VerifyEmail /></div>} />
-        <Route path="/complete-profile" element={<ProtectedRoute><CompleteProfile /></ProtectedRoute>} />
+        <Route path="/register" element={<PublicRoute><Register /></PublicRoute>} />
+        <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
+        {/* Pre-onboarding pages: minimal header (logo + log out) only */}
+        <Route path="/verify-email" element={<div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><AuthHeader /><VerifyEmail /></div>} />
+        <Route path="/complete-profile" element={<ProtectedRoute><div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><AuthHeader /><CompleteProfile /></div></ProtectedRoute>} />
+        <Route path="/forgot-password" element={<PublicRoute><ForgotPassword /></PublicRoute>} />
+        <Route path="/oauth/callback" element={<OAuthCallback />} />
 
         {/* Protected routes: sidebar layout — wrapped in ErrorBoundary so a crash
             in ProtectedLayout / Sidebar / TopHeader shows a fallback instead of a blank page */}

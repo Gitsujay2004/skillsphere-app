@@ -64,7 +64,11 @@ export default function ChatList() {
                     </span>
                   )}
                 </div>
-                {chat.skill && <SkillChip name={chat.skill} />}
+                {chat.skills?.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 mt-0.5">
+                    {chat.skills.map((s) => <SkillChip key={s} name={s} />)}
+                  </div>
+                )}
               </div>
             </Link>
           ))}
@@ -77,6 +81,6 @@ export default function ChatList() {
 function SkillChip({ name }) {
   const color = skillColor(name);
   return (
-    <span className={`text-xs mt-0.5 inline-block font-medium ${color.text}`}>{name}</span>
+    <span className={`text-xs inline-block font-medium ${color.text}`}>{name}</span>
   );
 }

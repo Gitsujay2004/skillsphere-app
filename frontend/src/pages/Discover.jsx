@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
@@ -17,14 +17,18 @@ const EXPERIENCE_OPTIONS = ["Beginner", "Intermediate", "Expert"];
 export default function Discover() {
   const { user } = useAuth();
   useSetTitle("Discover");
+  const user_matches_key = `user_matches_${user?.id || "anon"}`;
 
   const [recs, setRecs] = useState(() => {
-    try { return JSON.parse(sessionStorage.getItem("discover_matches") || "[]"); } catch { return []; }
+    try { return JSON.parse(sessionStorage.getItem(user_matches_key) || "[]"); } catch { return []; }
   });
   const [recsLoading, setRecsLoading] = useState(false);
   const [recsError, setRecsError] = useState("");
 
-  const [query, setQuery] = useState("");
+  const [searchParams] = useSearchParams();
+  const lastSearchParam = useRef(searchParams.get("q") || "");
+
+  const [query, setQuery] = useState(lastSearchParam.current);
   const [teachQuery, setTeachQuery] = useState("");
   const [expFilter, setExpFilter] = useState("");
   const [browseUsers, setBrowseUsers] = useState([]);
@@ -35,15 +39,15 @@ export default function Discover() {
 
   const hasSkills = (user?.skills_teaching?.length > 0) || (user?.skills_learning?.length > 0);
 
-  function fetchRecs() {
+  function fetchRecs(force = false) {
     if (!hasSkills) return;
     setRecsLoading(true);
     setRecsError("");
-    api.findMatches(6)
+    api.findMatches(6, force)
       .then((data) => {
         const matches = data.matches || [];
         setRecs(matches);
-        try { sessionStorage.setItem("discover_matches", JSON.stringify(matches)); } catch {}
+        try { sessionStorage.setItem(user_matches_key, JSON.stringify(matches)); } catch {}
       })
       .catch((err) => setRecsError(err.message))
       .finally(() => setRecsLoading(false));
@@ -74,6 +78,14 @@ export default function Discover() {
   }, [query, teachQuery, expFilter]);
 
   useEffect(() => { loadBrowse(1); }, [loadBrowse]);
+
+  useEffect(() => {
+    const q = searchParams.get("q") || "";
+    if (q !== lastSearchParam.current) {
+      lastSearchParam.current = q;
+      setQuery(q);
+    }
+  }, [searchParams]);
 
   function handleSearch(e) {
     e.preventDefault();
@@ -140,7 +152,7 @@ export default function Discover() {
         {!recsLoading && recs.length > 0 && (
           <>
             <div className="flex items-center justify-end mb-3">
-              <Button variant="ghost" size="sm" onClick={fetchRecs} disabled={recsLoading}>
+              <Button variant="ghost" size="sm" onClick={() => fetchRecs(true)} disabled={recsLoading}>
                 {recsLoading ? <Loader2 size={14} className="animate-spin mr-1.5" /> : null}
                 {recsLoading ? "Refreshing..." : "Refresh Matches"}
               </Button>

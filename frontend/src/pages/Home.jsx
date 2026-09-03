@@ -15,11 +15,11 @@ export default function Home() {
         <p className="animate-slide-up text-lg text-stone-500 dark:text-stone-400 mb-8 max-w-lg mx-auto leading-relaxed" style={{ animationDelay: "100ms" }}>
           SkillSphere connects you with peers who can teach what you want to learn — and learn what you can teach.
         </p>
-        <div className="animate-slide-up flex items-center justify-center gap-3" style={{ animationDelay: "200ms" }}>
-          <Link to="/register" className="btn-coral text-base !px-8 !py-3">
+        <div className="animate-slide-up flex flex-col sm:flex-row items-center justify-center gap-3" style={{ animationDelay: "200ms" }}>
+          <Link to="/register" className="btn-coral text-base !px-8 !py-3 w-full sm:w-auto text-center">
             Get Started Free
           </Link>
-          <Link to="/login" className="btn-secondary text-base !px-8 !py-3">
+          <Link to="/login" className="btn-secondary text-base !px-8 !py-3 w-full sm:w-auto text-center">
             I have an account
           </Link>
         </div>

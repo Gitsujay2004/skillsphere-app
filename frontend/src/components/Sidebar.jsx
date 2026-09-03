@@ -35,7 +35,7 @@ function getSubtitle(user) {
   return "View Profile";
 }
 
-export default function Sidebar() {
+export default function Sidebar({ mobileOpen, onClose }) {
   const { user, logout } = useAuth();
   const location = useLocation();
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
@@ -56,7 +56,21 @@ export default function Sidebar() {
   }
 
   return (
-    <aside className="fixed left-0 top-0 bottom-0 w-[230px] bg-white dark:bg-stone-900 border-r border-stone-200/30 dark:border-stone-700/20 flex flex-col z-40">
+    <>
+      {/* Mobile overlay */}
+      <div
+        className={`fixed inset-0 bg-black/40 backdrop-blur-sm z-40 lg:hidden transition-opacity duration-300 ${
+          mobileOpen ? "opacity-100" : "opacity-0 pointer-events-none"
+        }`}
+        onClick={onClose}
+        aria-hidden="true"
+      />
+
+      <aside
+        className={`fixed left-0 top-0 bottom-0 w-[230px] bg-white dark:bg-stone-900 border-r border-stone-200/30 dark:border-stone-700/20 flex flex-col z-50 lg:z-40 transition-transform duration-300 ease-in-out ${
+          mobileOpen ? "translate-x-0" : "-translate-x-full"
+        } lg:translate-x-0`}
+      >
       {/* Logo */}
       <div className="px-5 py-5 flex items-center gap-2.5">
         <div className="w-9 h-9 rounded-xl hero-gradient flex items-center justify-center shadow-glow-brand-sm flex-shrink-0">
@@ -75,6 +89,7 @@ export default function Sidebar() {
             <Link
               key={link.to}
               to={link.to}
+              onClick={onClose}
               className={`flex items-center gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-all duration-200 ${
                 active
                   ? "bg-gradient-to-r from-brand-50 to-brand-100/50 dark:from-brand-950/60 dark:to-brand-900/30 text-brand-700 dark:text-brand-300 shadow-soft"
@@ -99,6 +114,7 @@ export default function Sidebar() {
           {/* Profile — whole block is clickable */}
           <Link
             to={`/profile/${user?.id}`}
+            onClick={onClose}
             className="block rounded-xl px-2.5 py-2 hover:bg-white dark:hover:bg-stone-700/50 transition-all duration-200"
           >
             <div className="flex items-center gap-3">
@@ -121,6 +137,7 @@ export default function Sidebar() {
 
           <Link
             to="/settings"
+            onClick={onClose}
             className={`flex items-center gap-3 px-2.5 py-2 rounded-lg text-sm font-medium transition-all duration-200 ${
               isActive("/settings")
                 ? "bg-gradient-to-r from-brand-50 to-brand-100/50 dark:from-brand-950/60 dark:to-brand-900/30 text-brand-700 dark:text-brand-300 shadow-soft"
@@ -147,7 +164,7 @@ export default function Sidebar() {
 
       {/* Logout Confirmation Modal */}
       {showLogoutConfirm && (
-        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center z-50 px-4" onClick={() => setShowLogoutConfirm(false)}>
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center z-[60] px-4" onClick={() => setShowLogoutConfirm(false)}>
           <div className="bg-white dark:bg-stone-800 rounded-3xl shadow-lifted w-full max-w-sm p-6 animate-scale-in border border-stone-200/50 dark:border-stone-700/50" onClick={(e) => e.stopPropagation()}>
             <h3 className="section-title mb-2">Log out?</h3>
             <p className="text-sm text-stone-500 dark:text-stone-400 mb-6">Are you sure you want to log out? You'll need to log in again to access your account.</p>
@@ -158,6 +175,7 @@ export default function Sidebar() {
           </div>
         </div>
       )}
-    </aside>
+      </aside>
+    </>
   );
 }

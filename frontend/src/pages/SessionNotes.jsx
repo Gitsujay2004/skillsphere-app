@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
+import { formatDateTime } from "../lib/dateUtils.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
@@ -84,85 +85,6 @@ function AttendanceEngagementCard({ session }) {
   );
 }
 
-function QuizSection({ questions }) {
-  const [answers, setAnswers] = useState({});
-  const [submitted, setSubmitted] = useState(false);
-
-  function selectOption(idx, optIdx) {
-    setAnswers((prev) => ({ ...prev, [idx]: optIdx }));
-  }
-
-  function handleSubmit() {
-    setSubmitted(true);
-  }
-
-  function score() {
-    if (!submitted) return null;
-    let correct = 0;
-    questions.forEach((q, i) => {
-      if (answers[i] === q.correct_index) correct++;
-    });
-    return { correct, total: questions.length, pct: Math.round((correct / questions.length) * 100) };
-  }
-
-  const result = score();
-
-  return (
-    <div>
-      {submitted && result && (
-        <div className={`mb-4 p-3 rounded-xl text-sm font-medium ${
-          result.pct >= 70
-            ? "bg-mint-50 dark:bg-mint-900/20 text-mint-700 dark:text-mint-400 border border-mint-200 dark:border-mint-800"
-            : "bg-rose-50 dark:bg-rose-900/20 text-rose-700 dark:text-rose-400 border border-rose-200 dark:border-rose-800"
-        }`}>
-          Score: {result.correct}/{result.total} ({result.pct}%)
-        </div>
-      )}
-      <div className="space-y-5">
-        {questions.map((q, i) => (
-          <div key={i} className="space-y-2">
-            <p className="text-sm font-medium text-stone-800 dark:text-stone-200">
-              <span className="text-brand-500 mr-1.5">Q{i + 1}.</span>
-              {q.question}
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              {q.options?.map((opt, j) => {
-                const selected = answers[i] === j;
-                const isCorrect = j === q.correct_index;
-                let cls = "border-stone-200 dark:border-stone-600 bg-white dark:bg-stone-700 hover:border-brand-300 dark:hover:border-brand-500 text-stone-700 dark:text-stone-300";
-                if (submitted) {
-                  if (isCorrect) cls = "border-mint-400 bg-mint-50 dark:bg-mint-900/30 text-mint-700 dark:text-mint-300";
-                  else if (selected && !isCorrect) cls = "border-rose-400 bg-rose-50 dark:bg-rose-900/30 text-rose-700 dark:text-rose-300";
-                } else if (selected) {
-                  cls = "border-brand-400 bg-brand-50 dark:bg-brand-900/30 text-brand-700 dark:text-brand-300";
-                }
-                return (
-                  <button
-                    key={j}
-                    onClick={() => !submitted && selectOption(i, j)}
-                    disabled={submitted}
-                    className={`text-left text-xs px-3 py-2 rounded-lg border transition ${cls}`}
-                  >
-                    <span className="font-semibold mr-1">{String.fromCharCode(65 + j)}.</span> {opt}
-                  </button>
-                );
-              })}
-            </div>
-            {submitted && q.explanation && (
-              <p className="text-xs text-stone-500 dark:text-stone-400 italic mt-1">{q.explanation}</p>
-            )}
-          </div>
-        ))}
-      </div>
-      {!submitted && Object.keys(answers).length === questions.length && (
-        <Button variant="success" size="sm" className="mt-4" onClick={handleSubmit}>
-          Submit Quiz
-        </Button>
-      )}
-    </div>
-  );
-}
-
 export default function SessionNotes() {
   const { liveSessionId } = useParams();
   const setTitle = useSetTitle();
@@ -170,6 +92,8 @@ export default function SessionNotes() {
   const [notes, setNotes] = useState(null);
   const [loading, setLoading] = useState(true);
   const [generating, setGenerating] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState(null);
   const [error, setError] = useState(null);
 
   useEffect(() => {
@@ -202,6 +126,7 @@ export default function SessionNotes() {
   async function handleGenerate() {
     setGenerating(true);
     setError(null);
+    setDownloadError(null);
     try {
       const res = await api.generateSessionNotes(liveSessionId);
       setNotes(res.notes);
@@ -209,6 +134,26 @@ export default function SessionNotes() {
       setError(err.message || "Failed to generate notes");
     } finally {
       setGenerating(false);
+    }
+  }
+
+  async function handleDownloadPdf() {
+    setDownloading(true);
+    setDownloadError(null);
+    try {
+      const blob = await api.downloadSessionNotesPdf(liveSessionId);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "session_notes.pdf";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setDownloadError(err.message || "Failed to download PDF");
+    } finally {
+      setDownloading(false);
     }
   }
 
@@ -258,11 +203,12 @@ export default function SessionNotes() {
   }
 
   const isTeacher = session.my_role === "teacher";
+  const scheduled = session.scheduled_time ? formatDateTime(session.scheduled_time) : null;
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
         {/* Header */}
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h1 className="text-xl font-display font-bold text-stone-900 dark:text-stone-100">
               Session Notes
@@ -272,15 +218,13 @@ export default function SessionNotes() {
             </p>
           </div>
           <div className="flex items-center gap-2">
-            {notes && (
-              <a
-                href={api.notesPdfUrl(liveSessionId)}
-                className="text-xs font-medium text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 px-3 py-1.5 rounded-lg border border-brand-200 dark:border-brand-700"
-                download
-              >
-                Download PDF
-              </a>
-            )}
+            <button
+              onClick={handleDownloadPdf}
+              disabled={downloading}
+              className="text-xs font-medium text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 px-3 py-1.5 rounded-lg border border-brand-200 dark:border-brand-700 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              {downloading ? "Downloading..." : "Download PDF"}
+            </button>
             <Link
               to={`/classroom/${liveSessionId}`}
               className="text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium"
@@ -289,6 +233,12 @@ export default function SessionNotes() {
             </Link>
           </div>
         </div>
+
+        {downloadError && (
+          <p className="text-xs text-rose-600 dark:text-rose-400">
+            {downloadError}
+          </p>
+        )}
 
         {/* Attendance & Engagement */}
         <AttendanceEngagementCard session={session} />
@@ -301,15 +251,11 @@ export default function SessionNotes() {
             </div>
             <h3 className="card-title mb-1">No notes yet</h3>
             <p className="text-xs text-stone-500 dark:text-stone-400 mb-4 max-w-sm mx-auto">
-              Generate AI-powered notes from the session recording. Includes transcript, key points, concepts, and a quiz.
+              Generate a printable session summary PDF — no recording required.
             </p>
-            {session.has_recording ? (
-              <Button variant="primary" onClick={handleGenerate}>
-                Generate Notes
-              </Button>
-            ) : (
-              <p className="text-xs text-stone-400 dark:text-stone-500">Recording not yet available.</p>
-            )}
+            <Button variant="primary" onClick={handleGenerate}>
+              Generate Notes
+            </Button>
           </Card>
         )}
 
@@ -319,7 +265,7 @@ export default function SessionNotes() {
             <Spinner size="lg" className="mx-auto mb-4" />
             <h3 className="card-title mb-1">Generating Notes</h3>
             <p className="text-xs text-stone-500 dark:text-stone-400">
-              Transcribing audio and analyzing the session... This may take a minute.
+              Generating your session notes...
             </p>
           </Card>
         )}
@@ -337,90 +283,33 @@ export default function SessionNotes() {
         {/* Notes display */}
         {notes && (
           <>
-            {/* Summary */}
-            {notes.summary && (
+            {/* Description */}
+            {notes.description && (
               <Card className="p-5">
-                <h2 className="text-label mb-2">Summary</h2>
-                <p className="text-sm text-stone-700 dark:text-stone-300 leading-relaxed">{notes.summary}</p>
+                <p className="text-sm text-stone-700 dark:text-stone-300 leading-relaxed whitespace-pre-line">{notes.description}</p>
               </Card>
             )}
 
-            {/* Key Points */}
-            {notes.key_points?.length > 0 && (
-              <Card className="p-5">
-                <h2 className="text-label mb-3">Key Points</h2>
-                <ol className="space-y-2">
-                  {notes.key_points.map((point, i) => (
-                    <li key={i} className="flex items-start gap-2 text-sm text-stone-700 dark:text-stone-300">
-                      <span className="mt-0.5 flex-shrink-0 w-5 h-5 rounded-full bg-brand-100 dark:bg-brand-900/40 text-brand-600 dark:text-brand-400 text-xs font-bold flex items-center justify-center">
-                        {i + 1}
-                      </span>
-                      <span>{point}</span>
-                    </li>
-                  ))}
-                </ol>
-              </Card>
-            )}
-
-            {/* Important Concepts */}
-            {notes.important_concepts?.length > 0 && (
-              <Card className="p-5">
-                <h2 className="text-label mb-3">Important Concepts</h2>
-                <div className="space-y-3">
-                  {notes.important_concepts.map((c, i) => (
-                    <div key={i} className="border-l-2 border-brand-400 dark:border-brand-500 pl-3">
-                      <p className="text-sm font-semibold text-stone-800 dark:text-stone-200">{c.concept || c.name || "Concept"}</p>
-                      <p className="text-xs text-stone-600 dark:text-stone-400 mt-0.5">{c.explanation || c.description || ""}</p>
-                    </div>
-                  ))}
+            {/* Session details */}
+            <Card className="p-5">
+              <h2 className="text-label mb-3">Session Details</h2>
+              <dl className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <dt className="text-[10px] font-medium text-stone-400 dark:text-stone-500 uppercase mb-1">Date</dt>
+                  <dd className="text-sm font-semibold text-stone-800 dark:text-stone-200">{scheduled ? scheduled.date : (notes.date || "—")}</dd>
                 </div>
-              </Card>
-            )}
-
-            {/* Code Snippets */}
-            {notes.code_snippets?.length > 0 && (
-              <Card className="p-5">
-                <h2 className="text-label mb-3">Code Snippets</h2>
-                <div className="space-y-4">
-                  {notes.code_snippets.map((s, i) => (
-                    <div key={i}>
-                      <p className="text-xs font-medium text-stone-600 dark:text-stone-400 mb-1.5">{s.description}</p>
-                      <pre className="bg-stone-50 dark:bg-stone-900 border border-stone-200 dark:border-stone-700 rounded-xl p-3 overflow-x-auto text-xs text-stone-800 dark:text-stone-200 font-mono">
-                        {s.code}
-                      </pre>
-                    </div>
-                  ))}
+                <div>
+                  <dt className="text-[10px] font-medium text-stone-400 dark:text-stone-500 uppercase mb-1">Time</dt>
+                  <dd className="text-sm font-semibold text-stone-800 dark:text-stone-200">
+                    {scheduled ? `${scheduled.time} · ${session.duration_minutes} minutes` : (notes.time ? `${notes.time} · ${notes.duration || ""}` : (notes.duration || "—"))}
+                  </dd>
                 </div>
-              </Card>
-            )}
-
-            {/* Quiz */}
-            {notes.quiz_questions?.length > 0 && (
-              <Card className="p-5">
-                <h2 className="text-label mb-4">Quiz Yourself</h2>
-                <QuizSection questions={notes.quiz_questions} />
-              </Card>
-            )}
-
-            {/* Timestamped Sections */}
-            {notes.timestamped_sections?.length > 0 && (
-              <Card className="p-5">
-                <h2 className="text-label mb-3">Timeline</h2>
-                <div className="space-y-3">
-                  {notes.timestamped_sections.map((sec, i) => (
-                    <div key={i} className="flex gap-3">
-                      <span className="flex-shrink-0 text-xs font-mono font-medium text-brand-600 dark:text-brand-400 bg-brand-50 dark:bg-brand-900/30 px-2 py-1 rounded-lg mt-0.5">
-                        {sec.timestamp}
-                      </span>
-                      <div>
-                        <p className="text-sm font-medium text-stone-800 dark:text-stone-200">{sec.topic || sec.title}</p>
-                        {sec.summary && <p className="text-xs text-stone-600 dark:text-stone-400 mt-0.5">{sec.summary}</p>}
-                      </div>
-                    </div>
-                  ))}
+                <div>
+                  <dt className="text-[10px] font-medium text-stone-400 dark:text-stone-500 uppercase mb-1">Teacher</dt>
+                  <dd className="text-sm font-semibold text-stone-800 dark:text-stone-200">{notes.teacher || "—"}</dd>
                 </div>
-              </Card>
-            )}
+              </dl>
+            </Card>
           </>
         )}
       </div>

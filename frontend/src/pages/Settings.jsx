@@ -5,6 +5,7 @@ import { api } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
+import PasswordInput from "../ui/PasswordInput.jsx";
 import { User, Lock, Bell, Shield, Paintbrush, Sun, Moon, Monitor } from "lucide-react";
 
 const SECTIONS = [
@@ -199,9 +200,9 @@ export default function Settings() {
                   <form onSubmit={handleChangePassword} className="space-y-3 max-w-sm">
                     {pwError && <div className="bg-rose-50 dark:bg-rose-900/20 text-rose-700 dark:text-rose-400 text-xs px-3 py-2 rounded-xl">{pwError}</div>}
                     {pwMsg && <div className="bg-mint-50 dark:bg-mint-900/20 text-mint-700 dark:text-mint-400 text-xs px-3 py-2 rounded-xl">{pwMsg}</div>}
-                    <input type="password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} placeholder="Current password" className="input-base w-full" />
-                    <input type="password" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder="New password (min 8 characters)" className="input-base w-full" />
-                    <input type="password" value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} placeholder="Confirm new password" className="input-base w-full" />
+                    <PasswordInput label="Current Password" name="current_password" value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} placeholder="Current password" autoComplete="current-password" />
+                    <PasswordInput label="New Password" name="new_password" value={newPw} onChange={(e) => setNewPw(e.target.value)} placeholder="New password (min 8 characters)" autoComplete="new-password" />
+                    <PasswordInput label="Confirm New Password" name="confirm_password" value={confirmPw} onChange={(e) => setConfirmPw(e.target.value)} placeholder="Confirm new password" autoComplete="new-password" />
                     <Button variant="primary" type="submit" loading={pwSaving}>Update Password</Button>
                   </form>
                 </div>

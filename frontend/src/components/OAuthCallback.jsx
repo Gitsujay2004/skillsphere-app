@@ -1,19 +1,19 @@
-// OAuth callback handler for frontend.
-// This file handles redirects from OAuth providers and stores the JWT.
-
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { saveToken } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
 
 export default function OAuthCallback() {
-  const { user, refreshUser } = useAuth();
+  const { refreshUser } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const processed = useRef(false);
 
   useEffect(() => {
+    if (processed.current) return;
+
     const params = new URLSearchParams(location.search);
     const token = params.get("token");
     const errorParam = params.get("error");
@@ -25,9 +25,10 @@ export default function OAuthCallback() {
     }
 
     if (token) {
+      processed.current = true;
       saveToken(token);
       refreshUser()
-        .then(() => {
+        .then((user) => {
           const target = user?.profile_complete ? "/dashboard" : "/complete-profile";
           navigate(target, { replace: true });
         })
@@ -41,7 +42,7 @@ export default function OAuthCallback() {
       setError("No authentication token received.");
       setLoading(false);
     }
-  }, [location, navigate, refreshUser, user]);
+  }, [location, navigate, refreshUser]);
 
   if (loading) {
     return (

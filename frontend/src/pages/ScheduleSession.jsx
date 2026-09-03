@@ -39,7 +39,7 @@ export default function ScheduleSession() {
         accepted.forEach((r) => {
           // Only list connections where the current user is the TEACHER
           // (to_user_id teaches the skill; from_user_id is the learner/student).
-          if (r.to_user_id !== user?.id) return;
+          if (r.to_user_id !== user?.id || r.from_user_id === r.to_user_id) return;
           const studentId = r.from_user_id;
           if (!seen.has(studentId)) {
             seen.add(studentId);
@@ -176,7 +176,7 @@ export default function ScheduleSession() {
             {/* Date & Time */}
             <Card className="p-5">
               <h3 className="card-title mb-3">Date & Time</h3>
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-medium text-stone-500 dark:text-stone-400 mb-1 block">Date</label>
                   <input

@@ -6,7 +6,7 @@ import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Avatar from "../ui/Avatar.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
-import { Pencil, Paperclip, File, Check, CheckCheck } from "lucide-react";
+import { Pencil, Paperclip, File, Check, CheckCheck, ArrowLeft } from "lucide-react";
 import { parseUTCDate, formatDateTime } from "../lib/dateUtils.js";
 
 export default function Chat() {
@@ -131,7 +131,7 @@ export default function Chat() {
   }
 
   if (loading) return (
-    <div className="flex flex-col" style={{ height: "calc(100vh - 140px)" }}>
+    <div className="flex flex-col h-[calc(100dvh-96px)] sm:h-[calc(100dvh-112px)] lg:h-[calc(100dvh-120px)]">
       <div className="flex items-center gap-3 pb-3 border-b border-stone-200 dark:border-stone-700 flex-shrink-0 bg-white/80 dark:bg-stone-900/80 backdrop-blur-sm px-4 rounded-t-xl">
         <div className="w-9 h-9 rounded-full skeleton" />
         <div className="space-y-1.5 flex-1">
@@ -160,9 +160,16 @@ export default function Chat() {
   const isMe = (sid) => String(sid) === String(user.id);
 
   return (
-    <div className="flex flex-col" style={{ height: "calc(100vh - 140px)" }}>
+    <div className="flex flex-col h-[calc(100dvh-96px)] sm:h-[calc(100dvh-112px)] lg:h-[calc(100dvh-120px)]">
       {/* Header */}
       <div className="flex items-center gap-3 pb-3 border-b border-stone-200 dark:border-stone-700 flex-shrink-0 bg-white/80 dark:bg-stone-900/80 backdrop-blur-sm px-4 rounded-t-xl">
+        <Link
+          to="/chat"
+          aria-label="Back to messages"
+          className="lg:hidden w-11 h-11 flex-shrink-0 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+        >
+          <ArrowLeft size={20} />
+        </Link>
         <Link to={`/profile/${chat.other_user.id}`}>
           <Avatar src={chat.other_user.profile_photo} name={chat.other_user.name} size="sm" />
         </Link>
@@ -171,7 +178,11 @@ export default function Chat() {
             {chat.other_user.name}
           </Link>
           <div className="flex items-center gap-2">
-            {chat.skill && <span className="text-xs text-brand-600 dark:text-brand-400 font-medium">{chat.skill}</span>}
+            {chat.skills?.length > 1 ? (
+              <span className="text-xs text-brand-600 dark:text-brand-400 font-medium truncate">Connected via: {chat.skills.join(", ")}</span>
+            ) : chat.skill ? (
+              <span className="text-xs text-brand-600 dark:text-brand-400 font-medium">{chat.skill}</span>
+            ) : null}
             <span className={`w-2 h-2 rounded-full ${connected ? "bg-mint-500 shadow-sm shadow-mint-500/50" : "bg-stone-300 dark:bg-stone-600"}`} />
           </div>
         </div>
@@ -181,7 +192,7 @@ export default function Chat() {
             Notes
           </Button>
         )}
-        <Link to="/chat" className="text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium">All chats</Link>
+        <Link to="/chat" className="hidden lg:block text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium flex-shrink-0">All chats</Link>
       </div>
 
       {/* Main area */}

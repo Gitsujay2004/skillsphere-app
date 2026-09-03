@@ -102,7 +102,7 @@ function formatTimeAgo(dateStr) {
 function WelcomeBanner({ user }) {
   const firstName = user?.name?.split(" ")[0] || "User";
   return (
-    <div className="relative bg-gradient-to-br from-indigo-600 via-brand-500 to-violet-500 rounded-3xl p-8 overflow-hidden shadow-lg shadow-brand-500/15">
+    <div className="relative bg-gradient-to-br from-indigo-600 via-brand-500 to-violet-500 rounded-3xl p-6 sm:p-8 overflow-hidden shadow-lg shadow-brand-500/15">
       <div className="absolute top-[-40px] right-[-40px] w-[200px] h-[200px] bg-white/10 rounded-full" />
       <div className="absolute bottom-[-60px] right-[120px] w-[120px] h-[120px] bg-white/5 rounded-full" />
       <div className="absolute top-[20px] right-[280px] w-[60px] h-[60px] bg-white/10 rounded-full" />
@@ -165,7 +165,7 @@ function StatCard({ iconKey, label, value, caption }) {
 
 function RecommendedCard({ match }) {
   return (
-    <Link to={`/profile/${match.user_id}`} className="flex-shrink-0 w-64 card-interactive p-5">
+    <Link to={`/profile/${match.user_id}`} className="w-full card-interactive p-5">
       <div className="w-12 h-12 rounded-xl bg-brand-100 dark:bg-brand-900/30 flex items-center justify-center mb-3">
         <GraduationCap size={24} className="text-brand-500 dark:text-brand-400" />
       </div>
@@ -232,8 +232,10 @@ function TopCategoryBar({ name, count, max, color }) {
 export default function Dashboard() {
   const { user } = useAuth();
   useSetTitle("Dashboard");
+  const user_matches_key = `user_matches_${user?.id || "anon"}`;
+  const dashboard_recs_key = `dashboard_recs_${user?.id || "anon"}`;
   const [matches, setMatches] = useState(() => {
-    try { return JSON.parse(sessionStorage.getItem("dashboard_matches") || "[]"); } catch { return []; }
+    try { return JSON.parse(sessionStorage.getItem(user_matches_key) || "[]"); } catch { return []; }
   });
   const [matchesLoading, setMatchesLoading] = useState(false);
   const [stats, setStats] = useState(null);
@@ -241,7 +243,7 @@ export default function Dashboard() {
   const [history, setHistory] = useState([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [recs, setRecs] = useState(() => {
-    try { const v = sessionStorage.getItem("dashboard_recs"); return v ? JSON.parse(v) : null; } catch { return null; }
+    try { const v = sessionStorage.getItem(dashboard_recs_key); return v ? JSON.parse(v) : null; } catch { return null; }
   });
   const [recsLoading, setRecsLoading] = useState(false);
   const [recsRefreshing, setRecsRefreshing] = useState(false);
@@ -251,6 +253,7 @@ export default function Dashboard() {
 
   const teachCount = user?.skills_teaching?.length || 0;
   const learnCount = user?.skills_learning?.length || 0;
+  const learningCount = stats?.skills_in_progress_count ?? learnCount;
 
   useEffect(() => {
     api.getSessionStats()
@@ -283,14 +286,14 @@ export default function Dashboard() {
 
   const hasSkills = teachCount > 0 || learnCount > 0;
 
-  const fetchMatches = () => {
+  const fetchMatches = (force = false) => {
     if (!hasSkills) return;
     setMatchesLoading(true);
-    api.findMatches(5)
+    api.findMatches(5, force)
       .then((data) => {
         const m = data.matches || [];
         setMatches(m);
-        try { sessionStorage.setItem("dashboard_matches", JSON.stringify(m)); } catch {}
+        try { sessionStorage.setItem(user_matches_key, JSON.stringify(m)); } catch {}
       })
       .catch(() => {})
       .finally(() => setMatchesLoading(false));
@@ -301,7 +304,7 @@ export default function Dashboard() {
     api.getRecommendations()
       .then((data) => {
         setRecs(data);
-        try { sessionStorage.setItem("dashboard_recs", JSON.stringify(data)); } catch {}
+        try { sessionStorage.setItem(dashboard_recs_key, JSON.stringify(data)); } catch {}
       })
       .catch(() => setRecs(null))
       .finally(() => setRecsLoading(false));
@@ -312,7 +315,7 @@ export default function Dashboard() {
     try {
       const data = await api.refreshRecommendations();
       setRecs(data);
-      try { sessionStorage.setItem("dashboard_recs", JSON.stringify(data)); } catch {}
+      try { sessionStorage.setItem(dashboard_recs_key, JSON.stringify(data)); } catch {}
     } catch {} finally { setRecsRefreshing(false); }
   };
 
@@ -330,9 +333,9 @@ export default function Dashboard() {
       {statsLoading ? (
         <SkeletonStats />
       ) : (
-        <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
+        <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard iconKey="teaching" label="Teaching" value={teachCount} caption={teachCount === 0 ? "Add your first skill" : ""} />
-          <StatCard iconKey="learning" label="Learning" value={learnCount} caption={learnCount === 0 ? "Add learning goals" : ""} />
+          <StatCard iconKey="learning" label="Learning" value={learningCount} caption={learningCount === 0 ? "Add learning goals" : ""} />
           <StatCard iconKey="sessions" label="Sessions" value={stats ? stats.total_sessions_completed : "—"} caption={stats ? `${stats.sessions_completed_as_learner} as learner, ${stats.sessions_completed_as_teacher} as teacher` : ""} />
           <StatCard iconKey="skills" label="Skills Acquired" value={stats ? stats.skills_learned_count : "—"} caption={stats?.skills_learned?.length > 0 ? stats.skills_learned.join(", ") : ""} />
         </div>
@@ -380,16 +383,29 @@ export default function Dashboard() {
       )}
 
       <section className="animate-slide-up" style={{ animationDelay: "0.1s" }}>
-        <div className="flex items-center justify-between mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="section-title flex items-center gap-2.5">
               <span className="w-8 h-8 rounded-lg bg-brand-100 dark:bg-brand-900/30 flex items-center justify-center">
                 <Star size={18} className="text-brand-500 dark:text-brand-400" />
               </span>
             Recommended for You
           </h2>
-          <Link to="/discover" className="text-sm text-brand-600 dark:text-brand-400 font-medium hover:text-brand-700 dark:hover:text-brand-300 transition-colors">
-            View all →
-          </Link>
+          <div className="flex items-center gap-2.5">
+            {!matchesLoading && matches.length > 0 && (
+              <>
+                <button
+                  onClick={() => fetchMatches(true)}
+                  className="text-sm text-brand-600 dark:text-brand-400 font-medium hover:text-brand-700 dark:hover:text-brand-300 transition-colors whitespace-nowrap"
+                >
+                  Refresh Matches
+                </button>
+                <span className="text-stone-300 dark:text-stone-600 select-none" aria-hidden="true">|</span>
+              </>
+            )}
+            <Link to="/discover" className="text-sm text-brand-600 dark:text-brand-400 font-medium hover:text-brand-700 dark:hover:text-brand-300 transition-colors whitespace-nowrap">
+              View all →
+            </Link>
+          </div>
         </div>
 
         {matchesLoading && (
@@ -420,15 +436,7 @@ export default function Dashboard() {
 
         {!matchesLoading && matches.length > 0 && (
           <>
-            <div className="flex items-center justify-end mb-3">
-              <button
-                onClick={fetchMatches}
-                className="text-xs text-brand-600 dark:text-brand-400 font-medium hover:text-brand-700 dark:hover:text-brand-300 transition-colors"
-              >
-                Refresh Matches
-              </button>
-            </div>
-            <div className="flex gap-4 overflow-x-auto pb-2 scrollbar-thin">
+            <div className="grid gap-4 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {matches.map((m) => (
                 <RecommendedCard key={m.user_id} match={m} />
               ))}
@@ -479,7 +487,7 @@ export default function Dashboard() {
 
           {!recsLoading && recs && (
             <>
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="bg-white dark:bg-stone-800 rounded-3xl p-5 border border-stone-100 dark:border-stone-700/50 shadow-premium hover:shadow-premium-hover hover:-translate-y-0.5 transition-all duration-200">
                   <p className="text-xs font-medium text-stone-400 dark:text-stone-500 uppercase tracking-wider">Learning Streak</p>
                   <div className="flex items-center gap-2 mt-2">

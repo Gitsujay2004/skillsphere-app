@@ -188,7 +188,7 @@ export default function Quiz() {
     <div className="space-y-6 max-w-3xl">
         {/* Progress bar */}
         <div>
-          <div className="flex items-center justify-between mb-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2">
               <SkillBadge name={decodedSkill} />
               <span className="text-xs text-stone-500 dark:text-stone-400">Question {currentQ + 1} of {questions.length}</span>

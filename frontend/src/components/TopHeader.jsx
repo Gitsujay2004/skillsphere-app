@@ -1,27 +1,24 @@
 import { useState, useRef, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { parseUTCDate } from "../lib/dateUtils.js";
-import { Bell, ChevronDown } from "lucide-react";
+import GlobalSearch from "./GlobalSearch.jsx";
+import { Bell, Search, X, Menu } from "lucide-react";
 
-export default function TopHeader({ title }) {
-  const { user, logout } = useAuth();
+export default function TopHeader({ title, onToggleSidebar }) {
   const navigate = useNavigate();
 
   const [bellOpen, setBellOpen] = useState(false);
-  const [profileOpen, setProfileOpen] = useState(false);
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifsLoading, setNotifsLoading] = useState(false);
 
   const bellRef = useRef(null);
-  const profileRef = useRef(null);
 
   useEffect(() => {
     function handleClickOutside(e) {
       if (bellRef.current && !bellRef.current.contains(e.target)) setBellOpen(false);
-      if (profileRef.current && !profileRef.current.contains(e.target)) setProfileOpen(false);
     }
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
@@ -43,7 +40,6 @@ export default function TopHeader({ title }) {
   async function openBell() {
     const next = !bellOpen;
     setBellOpen(next);
-    setProfileOpen(false);
     if (next && notifications.length === 0) {
       setNotifsLoading(true);
       try {
@@ -79,6 +75,11 @@ export default function TopHeader({ title }) {
     }
   }
 
+  function handleSearchNavigate(path) {
+    setMobileSearchOpen(false);
+    navigate(path);
+  }
+
   function formatNotifTime(dateStr) {
     if (!dateStr) return "";
     const parsed = parseUTCDate(dateStr);
@@ -92,17 +93,45 @@ export default function TopHeader({ title }) {
   }
 
   return (
-    <header className="flex items-center justify-between px-8 py-4 border-b border-stone-100 dark:border-stone-800 bg-white/70 dark:bg-stone-900/70 backdrop-blur-xl sticky top-0 z-30">
-      <h1 className="font-display text-xl font-bold text-stone-900 dark:text-stone-100">
-        {title}
-      </h1>
+    <header className="relative flex items-center justify-between gap-3 px-3 sm:px-8 py-3 sm:py-4 border-b border-stone-100 dark:border-stone-800 bg-white/70 dark:bg-stone-900/70 backdrop-blur-xl sticky top-0 z-30">
+      <div className="flex items-center gap-1 sm:gap-3 min-w-0">
+        {/* Mobile hamburger */}
+        {onToggleSidebar && (
+          <button
+            onClick={onToggleSidebar}
+            aria-label="Open menu"
+            className="lg:hidden w-11 h-11 flex-shrink-0 rounded-xl flex items-center justify-center hover:bg-stone-100 dark:hover:bg-stone-800 transition-all duration-200"
+          >
+            <Menu className="w-5 h-5 text-stone-500 dark:text-stone-400" />
+          </button>
+        )}
 
-      <div className="flex items-center gap-3">
+        <h1 className="font-display text-lg sm:text-xl font-bold text-stone-900 dark:text-stone-100 truncate min-w-0">
+          {title}
+        </h1>
+      </div>
+
+      {/* Global search — desktop (centered in the free space, wider now) */}
+      <div className="hidden md:flex flex-1 justify-center px-4">
+        <GlobalSearch className="w-full max-w-2xl" onNavigate={handleSearchNavigate} />
+      </div>
+
+      <div className="flex items-center gap-1 sm:gap-2 flex-shrink-0">
+        {/* Mobile search toggle */}
+        <button
+          onClick={() => setMobileSearchOpen((v) => !v)}
+          aria-label="Search"
+          className="md:hidden w-11 h-11 flex-shrink-0 rounded-xl flex items-center justify-center hover:bg-stone-100 dark:hover:bg-stone-800 transition-all duration-200"
+        >
+          <Search className="w-5 h-5 text-stone-500 dark:text-stone-400" />
+        </button>
+
         {/* Notification bell */}
         <div className="relative" ref={bellRef}>
           <button
             onClick={openBell}
-            className="relative p-2.5 rounded-xl hover:bg-stone-100 dark:hover:bg-stone-800 transition-all duration-200"
+            aria-label="Notifications"
+            className="relative w-11 h-11 flex-shrink-0 rounded-xl flex items-center justify-center hover:bg-stone-100 dark:hover:bg-stone-800 transition-all duration-200"
           >
             <Bell className="w-5 h-5 text-stone-500 dark:text-stone-400" />
             {unreadCount > 0 && (
@@ -111,7 +140,7 @@ export default function TopHeader({ title }) {
           </button>
 
           {bellOpen && (
-            <div className="absolute right-0 mt-2 w-80 bg-white dark:bg-stone-800 rounded-xl shadow-elevated-lg border border-stone-200 dark:border-stone-700 py-2 z-50 max-h-96 overflow-y-auto">
+            <div className="absolute right-0 mt-2 w-80 max-w-[calc(100vw-2.5rem)] bg-white dark:bg-stone-800 rounded-xl shadow-elevated-lg border border-stone-200 dark:border-stone-700 py-2 z-50 max-h-96 overflow-y-auto">
               <div className="px-4 py-2 border-b border-stone-100 dark:border-stone-700 flex items-center justify-between">
                 <p className="text-sm font-semibold text-stone-900 dark:text-stone-100">Notifications</p>
                 {unreadCount > 0 && (
@@ -157,51 +186,23 @@ export default function TopHeader({ title }) {
             </div>
           )}
         </div>
-
-        {/* User info & profile dropdown */}
-        <div className="relative" ref={profileRef}>
-          <button
-            onClick={() => { setProfileOpen((v) => !v); setBellOpen(false); }}
-            className="flex items-center gap-2.5 p-1.5 -m-1.5 rounded-xl hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors duration-200"
-          >
-            <div className="w-8 h-8 rounded-full bg-brand-100 dark:bg-brand-900/30 flex items-center justify-center text-brand-600 dark:text-brand-400 text-sm font-bold flex-shrink-0">
-              {user?.profile_photo ? (
-                <img src={user.profile_photo} alt="" className="w-8 h-8 rounded-full object-cover" />
-              ) : (
-                (user?.name || "U").charAt(0).toUpperCase()
-              )}
-            </div>
-            <span className="text-sm font-medium text-stone-700 dark:text-stone-200 hidden sm:block">
-              {user?.name || "User"}
-            </span>
-            <ChevronDown className="w-4 h-4 text-stone-400 dark:text-stone-500" />
-          </button>
-
-          {profileOpen && (
-            <div className="absolute right-0 mt-2 w-48 bg-white dark:bg-stone-800 rounded-xl shadow-xl border border-stone-200 dark:border-stone-700 py-1 z-50">
-              <button
-                onClick={() => { setProfileOpen(false); navigate(`/profile/${user?.id}`); }}
-                className="w-full text-left px-4 py-2 text-sm text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-700 transition-colors"
-              >
-                View Profile
-              </button>
-              <button
-                onClick={() => { setProfileOpen(false); navigate("/settings"); }}
-                className="w-full text-left px-4 py-2 text-sm text-stone-700 dark:text-stone-200 hover:bg-stone-50 dark:hover:bg-stone-700 transition-colors"
-              >
-                Settings
-              </button>
-              <div className="border-t border-stone-100 dark:border-stone-700 my-1" />
-              <button
-                onClick={() => { setProfileOpen(false); logout(); navigate("/login"); }}
-                className="w-full text-left px-4 py-2 text-sm text-rose-600 dark:text-rose-400 hover:bg-stone-50 dark:hover:bg-stone-700 transition-colors"
-              >
-                Log out
-              </button>
-            </div>
-          )}
-        </div>
       </div>
+
+      {/* Global search — mobile expanded */}
+      {mobileSearchOpen && (
+        <div className="md:hidden absolute top-full left-0 right-0 px-4 py-3 bg-white/95 dark:bg-stone-900/95 backdrop-blur-xl border-b border-stone-100 dark:border-stone-800 shadow-sm z-40">
+          <div className="flex items-center gap-2">
+            <GlobalSearch autoFocus className="flex-1" onNavigate={handleSearchNavigate} />
+            <button
+              onClick={() => setMobileSearchOpen(false)}
+              aria-label="Close search"
+              className="p-2 rounded-lg text-stone-400 hover:text-stone-600 dark:hover:text-stone-200 hover:bg-stone-100 dark:hover:bg-stone-800 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
     </header>
   );
 }

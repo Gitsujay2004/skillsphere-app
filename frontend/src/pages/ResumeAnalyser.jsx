@@ -7,7 +7,6 @@ import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner, { SkeletonList } from "../ui/Spinner.jsx";
 import { SkillBadge } from "../ui/Badge.jsx";
-import EmptyState from "../ui/EmptyState.jsx";
 import { FileText, ClipboardList, AlertTriangle, Zap, Check, List, Lightbulb, Menu, Upload, ChevronDown, ChevronUp, ArrowRight, TrendingDown } from "lucide-react";
 
 const SECTION_LINKS = [
@@ -131,14 +130,60 @@ export default function ResumeAnalyser() {
     } catch (err) { setResumeError(err.message); } finally { setResumeUploading(false); }
   }
 
-  if (!user?.resume_url) {
+  if (!user?.resume_url && !uploadedFile) {
     return (
-      <EmptyState
-        icon={<FileText size={24} className="text-brand-500 dark:text-brand-300" />}
-        title="No resume uploaded"
-        description="Upload your resume on your profile page to unlock AI-powered skill analysis, gap detection, and quizzes."
-        action={<Link to={`/profile/${user?.id}`} className="btn-primary">Go to Profile</Link>}
-      />
+      <div className="space-y-6 max-w-6xl">
+        {/* Page Header */}
+        <div className="animate-slide-up">
+          <h1 className="page-title mb-2">Resume Analyzer</h1>
+          <p className="page-subtitle">AI-powered analysis of your resume to identify skills, gaps, and improvement opportunities.</p>
+        </div>
+
+        <Card className="p-6 max-w-xl shadow-premium">
+          <h3 className="text-label mb-3 flex items-center gap-1.5">
+            <Upload size={15} />
+            Upload Resume
+          </h3>
+
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.docx,application/pdf,application/msword,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            className="hidden"
+            onChange={(e) => { handleResumeUpload(e.target.files?.[0]); e.target.value = ""; }}
+          />
+
+          <div
+            onClick={() => fileInputRef.current?.click()}
+            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+            onDragLeave={() => setDragOver(false)}
+            onDrop={(e) => { e.preventDefault(); setDragOver(false); handleResumeUpload(e.dataTransfer.files?.[0]); }}
+            className={`cursor-pointer transition-all duration-200 rounded-2xl border-2 border-dashed p-8 text-center ${
+              dragOver
+                ? "border-brand-500 bg-brand-50 dark:bg-brand-900/20"
+                : "border-stone-300 dark:border-stone-600 hover:border-brand-400 hover:bg-brand-50/50 dark:hover:bg-brand-900/10"
+            }`}
+          >
+            {resumeUploading ? (
+              <div className="flex items-center justify-center gap-2 text-sm font-medium text-stone-600 dark:text-stone-300">
+                <Spinner size="sm" />
+                Uploading...
+              </div>
+            ) : (
+              <>
+                <div className="w-10 h-10 mx-auto mb-2 rounded-xl bg-gradient-to-br from-brand-500 to-indigo-500 text-white flex items-center justify-center shadow-sm">
+                  <Upload size={18} />
+                </div>
+                <p className="text-sm font-medium text-stone-700 dark:text-stone-200">Drag and drop or click to upload</p>
+                <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">PDF or DOCX, up to 5 MB</p>
+              </>
+            )}
+          </div>
+
+          {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{resumeError}</p>}
+          <p className="text-xs text-stone-400 dark:text-stone-500 mt-3">Upload your resume to unlock AI-powered skill analysis, gap detection, and quizzes.</p>
+        </Card>
+      </div>
     );
   }
 
@@ -229,7 +274,6 @@ export default function ResumeAnalyser() {
 
               {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{resumeError}</p>}
 
-              {/* Dropzone */}
               <input
                 ref={fileInputRef}
                 type="file"
@@ -237,23 +281,6 @@ export default function ResumeAnalyser() {
                 className="hidden"
                 onChange={(e) => { handleResumeUpload(e.target.files?.[0]); e.target.value = ""; }}
               />
-              <div
-                onClick={() => fileInputRef.current?.click()}
-                onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-                onDragLeave={() => setDragOver(false)}
-                onDrop={(e) => { e.preventDefault(); setDragOver(false); handleResumeUpload(e.dataTransfer.files?.[0]); }}
-                className={`mt-3 cursor-pointer transition-all duration-200 rounded-2xl border-2 border-dashed p-5 text-center ${
-                  dragOver
-                    ? "border-brand-500 bg-brand-50 dark:bg-brand-900/20"
-                    : "border-stone-300 dark:border-stone-600 hover:border-brand-400 hover:bg-brand-50/50 dark:hover:bg-brand-900/10"
-                }`}
-              >
-                <div className="w-10 h-10 mx-auto mb-2 rounded-xl bg-gradient-to-br from-brand-500 to-indigo-500 text-white flex items-center justify-center shadow-sm">
-                  <Upload size={18} />
-                </div>
-                <p className="text-sm font-medium text-stone-700 dark:text-stone-200">Drag and drop or click to upload</p>
-                <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">PDF or DOCX, up to 5 MB</p>
-              </div>
             </Card>
 
             {/* Quick stats */}

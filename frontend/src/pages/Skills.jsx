@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
@@ -8,10 +9,12 @@ import Input from "../ui/Input.jsx";
 import { FileInput } from "../ui/Input.jsx";
 import Badge, { SkillBadge } from "../ui/Badge.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
-import { FileText, GraduationCap, Star, BookOpen } from "lucide-react";
+import { FileText, GraduationCap, Star, BookOpen, CheckCircle2 } from "lucide-react";
 
 const ALLOWED_VIDEO = ["video/mp4", "video/webm", "video/ogg", "video/quicktime"];
 const ALLOWED_CERT = ["application/pdf", "image/png", "image/jpeg", "image/webp"];
+
+const CANCEL_REASONS = ["Found a different teacher", "No longer interested", "Schedule conflict", "Other"];
 
 const COMMON_SKILLS = [
   "Python", "JavaScript", "TypeScript", "Java", "C++", "C#", "Go", "Rust", "Ruby", "PHP", "Swift", "Kotlin",
@@ -52,6 +55,9 @@ export default function Skills() {
   useSetTitle("My Skills");
   const [teachSkills, setTeachSkills] = useState([]);
   const [learnSkills, setLearnSkills] = useState([]);
+  const [progress, setProgress] = useState([]);
+  const [startedSkills, setStartedSkills] = useState([]);
+  const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(true);
 
   // Add skill form state
@@ -79,10 +85,29 @@ export default function Skills() {
   const [editSaving, setEditSaving] = useState(false);
   const [editError, setEditError] = useState("");
 
+  // Mark-as-acquired confirm state
+  const [acquireTarget, setAcquireTarget] = useState(null);
+  const [acquiring, setAcquiring] = useState(false);
+
+  // Cancel-learning confirm state
+  const [cancelTarget, setCancelTarget] = useState(null);
+  const [cancelTeacher, setCancelTeacher] = useState("");
+  const [cancelReason, setCancelReason] = useState("");
+  const [cancelOtherReason, setCancelOtherReason] = useState("");
+  const [cancelError, setCancelError] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+
   useEffect(() => { loadSkills(); }, []);
 
   async function loadSkills() {
-    try { const data = await api.getSkills(); setTeachSkills(data.skills_teaching); setLearnSkills(data.skills_learning); } catch {} finally { setLoading(false); }
+    try {
+      const data = await api.getSkills();
+      setTeachSkills(data.skills_teaching);
+      setLearnSkills(data.skills_learning);
+      setProgress(data.skill_progress || []);
+      setStartedSkills(data.learning_started_skills || []);
+      setConnections(data.learning_connections || []);
+    } catch {} finally { setLoading(false); }
   }
 
   function resetAddForm() {
@@ -131,12 +156,52 @@ export default function Skills() {
     if (!lName.trim()) { setLError("Skill name is required"); return; }
     if (learnSkills.some((s) => s.toLowerCase() === lName.trim().toLowerCase())) { setLError("Already in your learning list"); return; }
     setLSaving(true);
-    try { const data = await api.addLearningSkill(lName.trim()); setLearnSkills(data.skills_learning); setLName(""); await refreshUser(); } catch (err) { setLError(err.message); } finally { setLSaving(false); }
+    try { const data = await api.addLearningSkill(lName.trim()); setLearnSkills(data.skills_learning); setProgress(data.skill_progress || progress); setLName(""); await refreshUser(); } catch (err) { setLError(err.message); } finally { setLSaving(false); }
   }
 
   async function handleRemoveLearn(skillName) {
-    try { const data = await api.removeLearningSkill(skillName); setLearnSkills(data.skills_learning); await refreshUser(); } catch (err) { alert(err.message); }
+    if (!window.confirm(`Are you sure you want to remove "${skillName}" from your learning list?`)) return;
+    try { const data = await api.removeLearningSkill(skillName); setLearnSkills(data.skills_learning); setProgress(data.skill_progress || progress); await refreshUser(); } catch (err) { alert(err.message); }
   }
+
+  function openCancel(skillName, teacherName) {
+    setCancelTarget(skillName);
+    setCancelTeacher(teacherName || "");
+    setCancelReason("");
+    setCancelOtherReason("");
+    setCancelError("");
+  }
+
+  async function handleCancel() {
+    if (!cancelTarget) return;
+    const reason = cancelReason === "Other" ? cancelOtherReason.trim() : cancelReason;
+    if (!reason) return;
+    setCancelling(true); setCancelError("");
+    try {
+      await api.cancelLearningSkill(cancelTarget, reason);
+      setCancelTarget(null); setCancelReason(""); setCancelOtherReason("");
+      await loadSkills();
+      await refreshUser();
+    } catch (err) { setCancelError(err.message); } finally { setCancelling(false); }
+  }
+
+  async function handleAcquire() {
+    if (!acquireTarget) return;
+    setAcquiring(true);
+    try {
+      const data = await api.acquireLearningSkill(acquireTarget);
+      setLearnSkills(data.skills_learning);
+      setProgress(data.skill_progress || progress);
+      setAcquireTarget(null);
+      await refreshUser();
+    } catch (err) { alert(err.message); } finally { setAcquiring(false); }
+  }
+
+  function getProgressFor(name) {
+    return progress.find((p) => p.skill_name.toLowerCase() === name.toLowerCase());
+  }
+
+  const acquiredSkills = progress.filter((p) => p.status === "completed");
 
   function openEdit(skill) {
     setEditing(skill);
@@ -251,7 +316,7 @@ export default function Skills() {
               <Card key={s.skill_name} className="p-4 relative overflow-hidden shadow-premium hover:shadow-premium-hover transition-all duration-300">
                 <div className="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-coral-400 to-coral-500" />
                 <div className="pl-2">
-                  <div className="flex items-start justify-between mb-2">
+                  <div className="flex flex-wrap items-start justify-between mb-2">
                     <SkillBadge name={s.skill_name} />
                     <div className="flex gap-2">
                       <Button variant="ghost" size="sm" onClick={() => openEdit(s)}>Edit</Button>
@@ -331,13 +396,56 @@ export default function Skills() {
         </h2>
 
         {learnSkills.length > 0 && (
-          <div className="flex flex-wrap gap-2 mb-6">
-            {learnSkills.map((name) => (
-              <span key={name} className="inline-flex items-center gap-1.5 bg-mint-50 dark:bg-mint-900/30 text-mint-700 dark:text-mint-400 text-sm font-medium px-3 py-1.5 rounded-full">
-                {name}
-                <button onClick={() => handleRemoveLearn(name)} className="text-mint-400 dark:text-mint-500 hover:text-rose-500 transition text-xs font-bold">&times;</button>
-              </span>
-            ))}
+          <div className="space-y-4 mb-6">
+            {learnSkills.map((name) => {
+              const p = getProgressFor(name);
+              const started = startedSkills.includes(name);
+              const conn = connections.find((c) => c.skill === name);
+              const sessions = p?.sessions_completed_for_this_skill || 0;
+              return (
+                <Card key={name} className="p-4 relative overflow-hidden shadow-premium">
+                  <div className="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-mint-400 to-mint-500" />
+                  <div className="pl-2">
+                    <div className="flex flex-wrap items-start justify-between mb-2 gap-3">
+                      <SkillBadge name={name} />
+                      <div className="flex gap-2 shrink-0">
+                        {started && (
+                          <Button variant="success" size="sm" onClick={() => setAcquireTarget(name)}>Mark as acquired</Button>
+                        )}
+                        {started && conn ? (
+                          <Button variant="ghost" size="sm" onClick={() => openCancel(name, conn.teacher_name)} className="!text-rose-500 hover:!bg-rose-50">Cancel</Button>
+                        ) : (
+                          <Button variant="ghost" size="sm" onClick={() => handleRemoveLearn(name)} className="!text-rose-500 hover:!bg-rose-50">Remove</Button>
+                        )}
+                      </div>
+                    </div>
+                    {started ? (
+                      <div className="text-xs text-stone-500 dark:text-stone-400 space-y-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-mint-100 dark:bg-mint-900/30 text-mint-700 dark:text-mint-400 font-medium">
+                            <GraduationCap size={12} />
+                            {sessions} session{sessions !== 1 ? "s" : ""} completed
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-stone-400 dark:text-stone-500">
+                          Mark as acquired whenever you feel ready — there's no fixed target.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="text-xs text-stone-500 dark:text-stone-400">
+                        <p className="mb-1">Not started yet — find a teacher</p>
+                        <Link
+                          to={`/discover?q=${encodeURIComponent(name)}`}
+                          className="inline-flex items-center font-medium text-brand-600 dark:text-brand-400 hover:underline"
+                        >
+                          Find a teacher
+                        </Link>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              );
+            })}
           </div>
         )}
 
@@ -362,6 +470,31 @@ export default function Skills() {
         </div>
         {lError && <p className="text-sm text-rose-600 dark:text-rose-400 mt-2">{lError}</p>}
       </section>
+
+      {/* Acquired */}
+      {acquiredSkills.length > 0 && (
+        <section className="animate-slide-up">
+          <h2 className="section-title flex items-center gap-2.5 mb-4">
+            <span className="w-8 h-8 rounded-lg bg-emerald-100 dark:bg-emerald-900/30 flex items-center justify-center">
+              <CheckCircle2 size={18} className="text-emerald-500 dark:text-emerald-400" />
+            </span>
+            Skills I've Acquired
+          </h2>
+          <div className="flex flex-wrap gap-2">
+            {acquiredSkills.map((p) => (
+              <span key={p.skill_name} className="inline-flex items-center gap-1.5 bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400 text-sm font-medium px-3 py-1.5 rounded-full">
+                <CheckCircle2 size={14} />
+                {p.skill_name}
+                {p.completed_at && (
+                  <span className="text-[10px] text-emerald-500/70 font-normal">
+                    {new Date(p.completed_at).toLocaleDateString()}
+                  </span>
+                )}
+              </span>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Edit Modal */}
       {editing && (
@@ -424,6 +557,77 @@ export default function Skills() {
             <div className="flex gap-3 pt-2">
               <Button variant="secondary" className="flex-1" onClick={() => setEditing(null)}>Cancel</Button>
               <Button variant="primary" className="flex-1" onClick={handleSaveEdit} loading={editSaving}>{editSaving ? "Saving..." : "Save Changes"}</Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mark-as-acquired confirm modal */}
+      {acquireTarget && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center z-50 px-4">
+          <div className="bg-white dark:bg-stone-800 rounded-3xl shadow-card-active w-full max-w-sm p-6 space-y-4 animate-scale-in">
+            <h3 className="section-title">Mark as acquired?</h3>
+            <p className="text-sm text-stone-500 dark:text-stone-400">
+              Have you fully learned <span className="font-medium text-stone-700 dark:text-stone-200">{acquireTarget}</span>? It will move out of your learning list and be added to your acquired skills.
+            </p>
+            <div className="flex gap-3 pt-1">
+              <Button variant="secondary" className="flex-1" onClick={() => setAcquireTarget(null)}>Cancel</Button>
+              <Button variant="success" className="flex-1" onClick={handleAcquire} loading={acquiring}>{acquiring ? "Saving..." : "Confirm"}</Button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Cancel-learning confirm modal */}
+      {cancelTarget && (
+        <div className="fixed inset-0 bg-black/40 backdrop-blur-sm flex items-center justify-center z-50 px-4">
+          <div className="bg-white dark:bg-stone-800 rounded-3xl shadow-card-active w-full max-w-md p-6 space-y-4 animate-scale-in">
+            <h3 className="section-title">Cancel learning?</h3>
+            <p className="text-sm text-stone-500 dark:text-stone-400">
+              Cancel learning <span className="font-medium text-stone-700 dark:text-stone-200">{cancelTarget}</span>
+              {cancelTeacher ? <> with <span className="font-medium text-stone-700 dark:text-stone-200">{cancelTeacher}</span></> : null}? This ends your active connection and removes the skill from your learning list. You can re-add it later to start fresh.
+            </p>
+
+            <div>
+              <label className="block text-sm font-medium text-stone-700 dark:text-stone-300 mb-1.5">
+                Reason <span className="text-rose-500">*</span>
+              </label>
+              <select
+                value={cancelReason}
+                onChange={(e) => setCancelReason(e.target.value)}
+                className="input-base"
+              >
+                <option value="">Select a reason (required)</option>
+                {CANCEL_REASONS.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
+            </div>
+
+            {cancelReason === "Other" && (
+              <div>
+                <label className="block text-sm font-medium text-stone-700 dark:text-stone-300 mb-1.5">Please specify</label>
+                <input
+                  type="text"
+                  value={cancelOtherReason}
+                  onChange={(e) => setCancelOtherReason(e.target.value)}
+                  placeholder="Tell the teacher why you're cancelling..."
+                  className="input-base"
+                />
+              </div>
+            )}
+
+            {cancelError && <p className="text-sm text-rose-600 dark:text-rose-400">{cancelError}</p>}
+
+            <div className="flex gap-3 pt-1">
+              <Button variant="secondary" className="flex-1" onClick={() => setCancelTarget(null)}>Keep learning</Button>
+              <Button
+                variant="ghost"
+                className="flex-1 !text-rose-500 hover:!bg-rose-50"
+                disabled={!((cancelReason === "Other" ? cancelOtherReason.trim() : cancelReason))}
+                onClick={handleCancel}
+                loading={cancelling}
+              >
+                {cancelling ? "Cancelling..." : "Cancel Connection"}
+              </Button>
             </div>
           </div>
         </div>

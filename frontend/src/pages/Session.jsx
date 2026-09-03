@@ -219,7 +219,7 @@ export default function SessionPage() {
                     <div className="text-center"><Spinner size="lg" className="mx-auto mb-2" /><span className="text-sm text-stone-400 dark:text-stone-500">Waiting for {session.other_user.name} to join...</span></div>
                   </div>
                 )}
-                {!audioOnly && <video ref={localVideoRef} autoPlay playsInline muted className="absolute bottom-3 right-3 rounded-xl border-2 border-white/20 bg-black" style={{ width: "140px", height: "105px", objectFit: "cover" }} />}
+                {!audioOnly && <video ref={localVideoRef} autoPlay playsInline muted className="absolute bottom-3 right-3 rounded-xl border-2 border-white/20 bg-black w-24 h-16 sm:w-[140px] sm:h-[105px]" style={{ objectFit: "cover" }} />}
                 {audioOnly && <video ref={localVideoRef} autoPlay playsInline muted className="hidden" />}
                 <div className="absolute bottom-3 left-3 flex gap-2">
                   <button onClick={toggleAudio} className="bg-white/20 hover:bg-white/30 text-white rounded-xl px-3 py-1.5 text-xs transition"><Mic size={18} /></button>

@@ -4,15 +4,16 @@ import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { Mail } from "lucide-react";
 import Button from "../ui/Button.jsx";
-import Input from "../ui/Input.jsx";
-import Spinner from "../ui/Spinner.jsx";
+
+const RESEND_COOLDOWN_SECONDS = 60;
 
 export default function VerifyEmail() {
   const { user, refreshUser } = useAuth();
   const navigate = useNavigate();
-  const [token, setToken] = useState("");
+  const [otp, setOtp] = useState("");
   const [verifying, setVerifying] = useState(false);
-  const [checking, setChecking] = useState(false);
+  const [resending, setResending] = useState(false);
+  const [cooldown, setCooldown] = useState(RESEND_COOLDOWN_SECONDS);
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
 
@@ -22,64 +23,78 @@ export default function VerifyEmail() {
     }
   }, [user, navigate]);
 
-  async function handleVerifyToken(e) {
+  useEffect(() => {
+    if (cooldown <= 0) return undefined;
+    const timer = setTimeout(() => setCooldown((s) => s - 1), 1000);
+    return () => clearTimeout(timer);
+  }, [cooldown]);
+
+  function handleOtpChange(e) {
+    setOtp(e.target.value.replace(/\D/g, "").slice(0, 6));
+    setError("");
+  }
+
+  async function handleVerifyOtp(e) {
     e.preventDefault();
     setError("");
     setSuccess("");
-    const trimmed = token.trim();
-    if (!trimmed) {
-      setError("Please paste your verification token.");
+    if (!user?.email) {
+      setError("Your session has expired. Please log in again.");
+      return;
+    }
+    const code = otp.trim();
+    if (!/^\d{6}$/.test(code)) {
+      setError("Enter the 6-digit code from your email.");
       return;
     }
     setVerifying(true);
     try {
-      const result = await api.verifyEmail(trimmed);
-      setSuccess("Email verified! Refreshing...");
+      await api.verifyOtp(user.email, code);
+      setSuccess("Email verified! Redirecting...");
       const u = await refreshUser();
-      if (u.email_verified) {
-        navigate(u.profile_complete ? "/dashboard" : "/complete-profile");
-      }
+      navigate(u.profile_complete ? "/dashboard" : "/complete-profile");
     } catch (err) {
-      setError(err.message || "Verification failed. Check the token and try again.");
+      setError(err.message || "Verification failed. Please try again.");
     } finally {
       setVerifying(false);
     }
   }
 
-  async function handleCheckVerification() {
+  async function handleResendOtp() {
+    if (cooldown > 0 || resending) return;
     setError("");
     setSuccess("");
-    setChecking(true);
+    if (!user?.email) {
+      setError("Your session has expired. Please log in again.");
+      return;
+    }
+    setResending(true);
     try {
-      const u = await refreshUser();
-      if (u.email_verified) {
-        navigate(u.profile_complete ? "/dashboard" : "/complete-profile");
-      } else {
-        setError("Not verified yet. Paste the token from the backend console and click Verify, or click the link in your email.");
-      }
+      await api.resendOtp(user.email);
+      setSuccess(`A new verification code was sent to ${user.email}.`);
+      setOtp("");
+      setCooldown(RESEND_COOLDOWN_SECONDS);
     } catch (err) {
-      setError(err.message || "Failed to check verification status.");
+      setError(err.message || "Could not resend the code. Please try again.");
     } finally {
-      setChecking(false);
+      setResending(false);
     }
   }
 
   return (
-    <div className="min-h-[80vh] flex items-center justify-center px-4 py-12">
+    <div className="min-h-[calc(100vh-3.5rem)] flex items-center justify-center px-4 py-12">
       <div className="w-full max-w-md text-center">
         <div className="card p-6 sm:p-8">
           <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center">
-            <Mail size={48} className="text-brand-400" />
+            <Mail size={48} className="text-brand-400" strokeWidth={1.75} />
           </div>
-          <h1 className="page-title mb-2">
-            Check your email
-          </h1>
+          <h1 className="page-title !text-3xl mb-2">Check your email</h1>
           <p className="text-stone-500 dark:text-stone-400 mb-6 text-sm">
-            We sent a verification link to{" "}
+            We sent a 6-digit verification code to{" "}
             <span className="font-medium text-stone-700 dark:text-stone-200">
               {user?.email || "your email"}
             </span>
-            . Click the link to verify your account.
+            . Enter it below to verify your account.
           </p>
 
           {error && (
@@ -93,34 +108,45 @@ export default function VerifyEmail() {
             </div>
           )}
 
-          <form onSubmit={handleVerifyToken} className="mb-4">
-            <p className="text-xs text-stone-400 dark:text-stone-500 mb-3">
-              In dev mode, check the backend console for the verification token.
-            </p>
-            <Input
+          <form onSubmit={handleVerifyOtp} className="mb-4">
+            <input
               type="text"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder="Paste verification token"
-              className="mb-3"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
+              maxLength={6}
+              value={otp}
+              onChange={handleOtpChange}
+              placeholder="••••••"
+              aria-label="6-digit verification code"
+              className="input-base text-center text-2xl font-semibold tracking-[0.5em] mb-4"
             />
-            <Button type="submit" variant="success" loading={verifying} className="w-full">
-              {verifying ? "Verifying..." : "Verify with token"}
+            <Button type="submit" variant="primary" loading={verifying} className="w-full">
+              {verifying ? "Verifying..." : "Verify OTP"}
             </Button>
           </form>
 
-          <div className="relative mb-4">
-            <div className="absolute inset-0 flex items-center">
-              <div className="w-full border-t border-stone-200" />
-            </div>
-            <div className="relative flex justify-center text-sm">
-              <span className="bg-white dark:bg-stone-800 px-3 text-stone-400 dark:text-stone-500">or</span>
-            </div>
-          </div>
+          <p className="text-sm text-stone-500 dark:text-stone-400">
+            Didn&apos;t get the code?{" "}
+            {cooldown > 0 ? (
+              <span className="text-stone-400 dark:text-stone-500">
+                Resend OTP ({cooldown}s)
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={handleResendOtp}
+                disabled={resending}
+                className="font-semibold text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 transition-colors disabled:opacity-50"
+              >
+                {resending ? "Sending..." : "Resend OTP"}
+              </button>
+            )}
+          </p>
 
-          <Button variant="secondary" onClick={handleCheckVerification} loading={checking} className="w-full">
-            {checking ? "Checking..." : "I've verified - continue"}
-          </Button>
+          <p className="text-xs text-stone-400 dark:text-stone-500 mt-5">
+            Running locally without SMTP? The current code is printed in the backend console.
+          </p>
         </div>
       </div>
     </div>

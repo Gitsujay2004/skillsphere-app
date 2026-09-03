@@ -21,6 +21,7 @@ const SIZES = {
   md: "w-10 h-10 text-sm",
   lg: "w-12 h-12 text-base",
   xl: "w-20 h-20 text-2xl",
+  "2xl": "w-24 h-24 text-3xl",
 };
 
 export default function Avatar({ src, name, size = "md", className = "" }) {

@@ -31,8 +31,8 @@ export default function CompleteProfile() {
   const [form, setForm] = useState({
     first_name: user?.first_name || "",
     last_name: user?.last_name || "",
-    bio: "",
-    location: "",
+    bio: user?.bio || "",
+    location: user?.location || "",
     experience_level: "Beginner",
     interests: "",
     timezone: "",

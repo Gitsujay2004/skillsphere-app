@@ -4,13 +4,14 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
+import RateSessionModal from "../components/RateSessionModal.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
 import Badge from "../ui/Badge.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner, { SkeletonList } from "../ui/Spinner.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
-import { Calendar, Clock, MonitorPlay, X } from "lucide-react";
+import { Calendar, Clock, MonitorPlay, Star, X } from "lucide-react";
 import {
   formatDateTime,
   getTimeUntilSession,
@@ -26,6 +27,7 @@ export default function LiveSessions() {
   const [now, setNow] = useState(Date.now());
   const [cancellingId, setCancellingId] = useState(null);
   const [confirmCancelId, setConfirmCancelId] = useState(null);
+  const [rateSession, setRateSession] = useState(null);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 30000);
@@ -258,6 +260,16 @@ export default function LiveSessions() {
                             {hasNotes ? "View Session Notes" : "Generate Notes"}
                           </Link>
 
+                          {session.my_role === "student" && session.effective_status === "completed" && !session.has_reviewed && (
+                            <button
+                              onClick={() => setRateSession(session)}
+                              className="block w-full text-center px-4 py-2 bg-amber-50 dark:bg-amber-900/20 text-amber-600 dark:text-amber-400 rounded-lg hover:bg-amber-100 dark:hover:bg-amber-800 transition-colors font-medium text-sm"
+                            >
+                              <Star size={14} className="inline mr-1 text-amber-400 fill-amber-400" />
+                              Rate this session
+                            </button>
+                          )}
+
                           <Button
                             variant="ghost"
                             size="sm"
@@ -389,7 +401,7 @@ export default function LiveSessions() {
                       </p>
                     </div>
 
-<div className="flex gap-3">
+<div className="flex flex-wrap gap-3">
                       {canJoinSession(selectedSession) ? (
                         <Link
                           to={`/classroom/${selectedSession.id}`}
@@ -445,6 +457,14 @@ export default function LiveSessions() {
                   </div>
                 </div>
               </div>
+            )}
+
+            {rateSession && (
+              <RateSessionModal
+                session={rateSession}
+                onClose={() => setRateSession(null)}
+                onRated={loadLiveSessions}
+              />
             )}
           </div>
         )}

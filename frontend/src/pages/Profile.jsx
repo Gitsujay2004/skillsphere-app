@@ -1,24 +1,94 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, Fragment } from "react";
 import { useParams, Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
-import Badge, { SkillBadge, StatusBadge } from "../ui/Badge.jsx";
+import { SkillBadge, StatusBadge } from "../ui/Badge.jsx";
 import Button from "../ui/Button.jsx";
-import Input, { Textarea, Select, FileInput } from "../ui/Input.jsx";
-import Spinner, { SkeletonProfile } from "../ui/Spinner.jsx";
-import { FileText, Camera, GraduationCap, X, Star, User } from "lucide-react";
+import Input, { Textarea, Select } from "../ui/Input.jsx";
+import { SkeletonProfile } from "../ui/Spinner.jsx";
+import EmptyState from "../ui/EmptyState.jsx";
+import {
+  FileText,
+  Camera,
+  GraduationCap,
+  X,
+  Star,
+  User,
+  MapPin,
+  BookOpen,
+  Calendar,
+  Sparkles,
+  Award,
+  Clock,
+  CalendarDays,
+  MessageSquare,
+  Pencil,
+  Video,
+  Globe,
+} from "lucide-react";
+
+function GitHubIcon({ className = "" }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57C20.565 21.795 24 17.31 24 12 24 5.37 18.63 0 12 0z" />
+    </svg>
+  );
+}
+
+function LinkedInIcon({ className = "" }) {
+  return (
+    <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.225 0z" />
+    </svg>
+  );
+}
 
 const EXPERIENCE_LEVELS = ["Beginner", "Intermediate", "Expert"];
+
+function cleanLocation(loc) {
+  const v = (loc || "").trim();
+  return v && !["undefined", "null"].includes(v.toLowerCase()) ? v : "";
+}
 
 function StarRating({ rating, size = "text-xs" }) {
   return (
     <div className="flex items-center gap-0.5">
       {[1, 2, 3, 4, 5].map((star) => (
-        star <= Math.round(rating) ? <Star size={14} className="text-amber-400 fill-amber-400" /> : <Star size={14} className="text-stone-300 dark:text-stone-600" />
+        star <= Math.round(rating) ? <Star size={14} className="text-amber-400 fill-amber-400 drop-shadow-[0_0_3px_rgba(245,158,11,0.5)]" /> : <Star size={14} className="text-stone-300 dark:text-stone-600" />
       ))}
+    </div>
+  );
+}
+
+function SectionHeader({ icon, title, count, chipClass }) {
+  return (
+    <div className="flex items-center mb-4">
+      <h2 className="section-title flex items-center gap-2.5">
+        <span className={`w-8 h-8 rounded-lg flex items-center justify-center shadow-sm ${chipClass}`}>{icon}</span>
+        {title}
+      </h2>
+      {typeof count === "number" && count > 0 && (
+        <span className="ml-3 text-xs font-semibold px-2 py-0.5 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-500 dark:text-stone-400">{count}</span>
+      )}
+      <span className="flex-1 h-px ml-3 bg-gradient-to-r from-stone-200 via-stone-200/50 to-transparent dark:from-stone-700/60 dark:via-stone-700/30" aria-hidden="true" />
+    </div>
+  );
+}
+
+function StatCard({ icon, bg, label, value, caption }) {
+  return (
+    <div className="bg-white dark:bg-stone-800 rounded-3xl p-4 sm:p-5 shadow-premium border border-stone-100 dark:border-stone-700/50 hover:shadow-premium-hover hover:-translate-y-0.5 transition-all duration-200">
+      <div className="flex items-center gap-3 sm:gap-4">
+        <div className={`w-10 h-10 sm:w-12 sm:h-12 rounded-xl ${bg} flex items-center justify-center flex-shrink-0`}>{icon}</div>
+        <div className="min-w-0">
+          <p className="text-xs font-medium text-stone-400 dark:text-stone-500 uppercase tracking-wider truncate">{label}</p>
+          <p className="text-2xl sm:text-3xl font-display font-bold text-stone-900 dark:text-stone-100 mt-0.5 leading-tight">{value}</p>
+          {caption && <p className="text-xs text-stone-400 dark:text-stone-500 truncate">{caption}</p>}
+        </div>
+      </div>
     </div>
   );
 }
@@ -26,12 +96,12 @@ function StarRating({ rating, size = "text-xs" }) {
 function CertificateLinks({ certs, label }) {
   if (!certs || certs.length === 0) return null;
   return (
-    <div className="mt-1">
-      <p className="text-xs text-stone-400 dark:text-stone-500 mb-1">{label}:</p>
+    <div>
+      <p className="text-xs font-medium text-stone-400 dark:text-stone-500 mb-1.5">{label}:</p>
       <div className="flex flex-wrap gap-2">
         {certs.map((c, i) => (
-          <a key={i} href={c.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
-            <FileText size={20} />
+          <a key={i} href={c.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2.5 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
+            <FileText size={14} />
             {c.title || `Certificate ${i + 1}`}
           </a>
         ))}
@@ -40,7 +110,98 @@ function CertificateLinks({ certs, label }) {
   );
 }
 
+function SkillCard({ skill, reviews }) {
+  const skillReviews = (reviews || []).filter((r) => r.skill === skill.skill_name);
+  const reviewCount = skill.review_count != null ? skill.review_count : skillReviews.length;
+  const certCount = (skill.certificates?.length || 0) + (skill.experience_certificates?.length || 0);
+  return (
+    <Card className="overflow-hidden flex flex-col border border-stone-100 dark:border-stone-700/50 hover:border-brand-200/70 dark:hover:border-brand-800/60">
+      <div className="h-1 bg-gradient-to-r from-brand-500 via-violet-400 to-coral-400" />
+      {skill.demo_video_url ? (
+        <div className="bg-black">
+          <video src={skill.demo_video_url} controls preload="metadata" className="w-full aspect-video max-h-[440px] object-cover bg-black" />
+        </div>
+      ) : (
+        <div className="aspect-video bg-stone-100 dark:bg-stone-800 flex items-center justify-center">
+          <Video size={28} className="text-stone-300 dark:text-stone-600" />
+        </div>
+      )}
+      <div className="p-5 sm:p-6 flex-1 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <SkillBadge name={skill.skill_name} className="!text-base !px-4 !py-1.5" />
+          <div className="flex items-center gap-2.5 text-xs text-stone-500 dark:text-stone-400">
+            {skill.rating_avg != null && (
+              <span className="inline-flex items-center gap-1 text-amber-600 dark:text-amber-400 font-medium">
+                <Star size={14} className="text-amber-400 fill-amber-400 drop-shadow-[0_0_4px_rgba(245,158,11,0.55)] animate-pulse-soft" />
+                {skill.rating_avg.toFixed(1)}/5
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1">
+              <Calendar size={14} className="text-stone-400 dark:text-stone-500" />
+              {skill.sessions_taught} session{skill.sessions_taught !== 1 ? "s" : ""}
+            </span>
+          </div>
+        </div>
+        {skill.rating_avg != null && (
+          <div className="flex items-center gap-2">
+            <StarRating rating={skill.rating_avg} />
+            <span className="text-xs text-stone-400 dark:text-stone-500">({reviewCount} review{reviewCount !== 1 ? "s" : ""})</span>
+          </div>
+        )}
+        {certCount > 0 && (
+          <div className="inline-flex items-center gap-1.5 rounded-lg bg-amber-50 dark:bg-amber-900/20 px-2.5 py-1 text-xs font-medium text-amber-700 dark:text-amber-400">
+            <Award size={14} />
+            {certCount} certificate{certCount !== 1 ? "s" : ""}
+          </div>
+        )}
+        <CertificateLinks certs={skill.certificates} label="Certificates" />
+        <CertificateLinks certs={skill.experience_certificates} label="Experience Certificates" />
+      </div>
+    </Card>
+  );
+}
+
 const emptyEducation = () => ({ degree: "", institution: "", field_of_study: "", year_of_completion: null });
+
+const WEEK_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const WEEK_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+function AvailabilityGrid({ availability }) {
+  return (
+    <Card className="p-5 sm:p-6 border-l-4 border-l-emerald-200 dark:border-l-emerald-800">
+      <div className="grid grid-cols-[58px_1fr] gap-x-4">
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500">Day</span>
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500 text-right">Time</span>
+        {WEEK_DAYS.map((day, i) => {
+          const slots = availability.filter((a) => a.day.toLowerCase() === day.toLowerCase());
+          return (
+            <Fragment key={day}>
+              <div className={`flex items-center gap-1.5 py-2.5 text-sm border-t border-stone-100 dark:border-stone-700/40 ${slots.length ? "font-semibold text-stone-800 dark:text-stone-100" : "text-stone-300 dark:text-stone-600"}`}>
+                {slots.length > 0 && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                {WEEK_ABBR[i]}
+              </div>
+              <div className="py-2 text-right border-t border-stone-100 dark:border-stone-700/40">
+                {slots.length > 0 ? (
+                  <div className="flex flex-col items-end gap-1.5">
+                    {slots.map((slot, j) => (
+                      <span key={j} className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-100 dark:border-emerald-800/60 rounded-lg px-2 py-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 transition-colors">
+                        <Clock size={11} />
+                        {slot.start_time}&ndash;{slot.end_time}
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <span className="inline-flex items-center text-[11px] text-stone-300 dark:text-stone-600 bg-stone-50 dark:bg-stone-800/60 border border-stone-100 dark:border-stone-700/40 rounded-md px-1.5 py-0.5">&mdash;</span>
+                )}
+              </div>
+            </Fragment>
+          );
+        })}
+      </div>
+      <p className="text-[11px] text-stone-400 dark:text-stone-500 mt-3 text-center">Weekly schedule &mdash; shown in your local timezone</p>
+    </Card>
+  );
+}
 
 export default function Profile() {
   const { id } = useParams();
@@ -70,6 +231,9 @@ export default function Profile() {
   const [resumeUploading, setResumeUploading] = useState(false);
   const [resumeError, setResumeError] = useState("");
 
+  const [learningProgress, setLearningProgress] = useState([]);
+  const [startedSkills, setStartedSkills] = useState([]);
+
   useEffect(() => {
     setLoading(true);
     api.getUserProfile(id)
@@ -87,6 +251,17 @@ export default function Profile() {
           preferred = canTeach.find((s) => wants.includes(s.toLowerCase())) || null;
         }
         setRequestSkill(preferred || canTeach[0]);
+        if (me?.id === id) {
+          api.getSkills()
+            .then((sd) => {
+              setLearningProgress(sd.skill_progress || []);
+              setStartedSkills(sd.learning_started_skills || []);
+            })
+            .catch(() => {});
+        } else {
+          setLearningProgress([]);
+          setStartedSkills([]);
+        }
       })
       .catch((err) => setError(err.message))
       .finally(() => setLoading(false));
@@ -102,10 +277,13 @@ export default function Profile() {
       first_name: firstName,
       last_name: lastName,
       bio: profile.bio || "",
-      location: profile.location || "",
+      location: cleanLocation(profile.location),
       experience_level: profile.experience_level || "Beginner",
       interests: (profile.interests || []).join(", "),
       education_details: (profile.education_details || []).map((e) => ({ ...e })),
+      github_url: profile.github_url || "",
+      linkedin_url: profile.linkedin_url || "",
+      portfolio_url: profile.portfolio_url || "",
     });
     setEditPhoto(null);
     setEditPhotoPreview(null);
@@ -197,6 +375,24 @@ export default function Profile() {
     if (!editForm.last_name?.trim()) { setEditError("Last name is required"); return; }
     if (!editForm.bio?.trim()) { setEditError("Bio is required"); return; }
     if (!editForm.location?.trim()) { setEditError("Location is required"); return; }
+
+    const socialLinks = {
+      github_url: (editForm.github_url || "").trim(),
+      linkedin_url: (editForm.linkedin_url || "").trim(),
+      portfolio_url: (editForm.portfolio_url || "").trim(),
+    };
+    for (const [key, label] of [
+      ["github_url", "GitHub URL"],
+      ["linkedin_url", "LinkedIn URL"],
+      ["portfolio_url", "Portfolio / Website URL"],
+    ]) {
+      const url = socialLinks[key];
+      if (url && !/^https?:\/\/\S+$/i.test(url)) {
+        setEditError(`${label} must start with http:// or https://`);
+        return;
+      }
+    }
+
     setEditSaving(true);
     try {
       const body = {
@@ -209,6 +405,7 @@ export default function Profile() {
         education_details: (editForm.education_details || []).filter(
           (en) => en.degree || en.institution || en.field_of_study || en.year_of_completion
         ),
+        ...socialLinks,
       };
       if (editPhoto) {
         const reader = new FileReader();
@@ -233,6 +430,7 @@ export default function Profile() {
 
   async function handleSendRequest() {
     if (!requestSkill) return;
+    if (id === me?.id) { setRequestMsg("You cannot send a request to yourself"); return; }
     setRequesting(true); setRequestMsg("");
     try {
       const data = await api.sendRequest(id, requestSkill);
@@ -271,323 +469,532 @@ export default function Profile() {
 
   const canRequest = !isOwnProfile && profile.skills_they_can_teach?.length > 0;
   const educationList = editing ? (editForm.education_details || []) : (profile.education_details || []);
-  const photoSrc = editPhotoPreview || profile.profile_photo || null;
+  const totalSessions = (profile.skills_teaching || []).reduce((sum, s) => sum + (s.sessions_taught || 0), 0);
+  const ratedSkills = (profile.skills_teaching || []).filter((s) => s.rating_avg != null);
+  const avgRating = ratedSkills.length > 0 ? ratedSkills.reduce((sum, s) => sum + s.rating_avg, 0) / ratedSkills.length : null;
+  const locationValue = cleanLocation(profile.location);
+  const hasLocation = Boolean(locationValue);
+
+  /* ===== Sections — assembled into the two-column (view) / single-column (edit) layouts below ===== */
+
+  const educationSection = (
+    <section>
+      <SectionHeader icon={<GraduationCap size={18} className="text-brand-500 dark:text-brand-400" />} chipClass="bg-brand-100 dark:bg-brand-900/30" title="Education" count={educationList.length} />
+      {editing ? (
+        <div className="space-y-3">
+          {educationList.length === 0 && <p className="text-sm text-stone-400">No education details added yet.</p>}
+          {educationList.map((ed, idx) => (
+            <Card key={idx} className="p-5 space-y-2">
+              <div className="flex items-start justify-between">
+                <p className="text-xs font-medium text-stone-500 dark:text-stone-400">Education {idx + 1}</p>
+                <button onClick={() => removeEducationEntry(idx)} className="text-rose-400 hover:text-rose-600 text-xs transition">&times; Remove</button>
+              </div>
+              <Input value={ed.degree || ""} onChange={(e) => updateEducationField(idx, "degree", e.target.value)} placeholder="Degree / Qualification (e.g. B.Sc, MCA, Diploma)" label="Degree" />
+              <Input value={ed.institution || ""} onChange={(e) => updateEducationField(idx, "institution", e.target.value)} placeholder="Institution name (e.g. MIT, IIT Delhi)" label="Institution" />
+              <Input value={ed.field_of_study || ""} onChange={(e) => updateEducationField(idx, "field_of_study", e.target.value)} placeholder="Field of study (e.g. Computer Science)" label="Field of Study" />
+              <Input type="number" value={ed.year_of_completion || ""} onChange={(e) => updateEducationField(idx, "year_of_completion", e.target.value ? parseInt(e.target.value) : null)} placeholder="Year of completion (e.g. 2023)" label="Year of Completion" min="1950" max="2099" />
+            </Card>
+          ))}
+          <Button variant="secondary" size="sm" onClick={addEducationEntry}>+ Add education</Button>
+        </div>
+      ) : educationList.length > 0 ? (
+        <div className="space-y-4">
+          {educationList.map((ed, idx) => (
+            <Card key={idx} className="p-5 sm:p-6 border border-stone-100 dark:border-stone-700/50 border-l-4 border-l-brand-200 dark:border-l-brand-800">
+              <div className="flex items-start gap-4">
+                <div className="w-12 h-12 rounded-xl bg-gradient-to-br from-brand-100 to-brand-50 dark:from-brand-900/40 dark:to-brand-900/20 flex items-center justify-center text-brand-500 shrink-0">
+                  <GraduationCap size={24} />
+                </div>
+                <div className="min-w-0">
+                  {ed.degree && <p className="text-base font-bold text-stone-900 dark:text-stone-100">{ed.degree}</p>}
+                  {ed.field_of_study && <p className="text-sm text-stone-600 dark:text-stone-400">{ed.field_of_study}</p>}
+                  {ed.institution && <p className="text-sm text-stone-500 dark:text-stone-500">{ed.institution}</p>}
+                  {ed.year_of_completion && (
+                    <p className="inline-flex items-center gap-1.5 text-xs text-stone-400 dark:text-stone-500 mt-1.5">
+                      <Calendar size={12} />
+                      Completed {ed.year_of_completion}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      ) : (
+        <EmptyState icon={<GraduationCap size={32} />} title="No education listed" description="Degrees and certifications help build trust with learners." className="!py-8" />
+      )}
+    </section>
+  );
+
+  const interestsSection = (
+    <section>
+      <SectionHeader icon={<Sparkles size={18} className="text-rose-500 dark:text-rose-400" />} chipClass="bg-rose-100 dark:bg-rose-900/30" title="Interests" count={profile.interests?.length || 0} />
+      {editing ? (
+        <Input value={editForm.interests} onChange={(e) => setEditForm((f) => ({ ...f, interests: e.target.value }))} placeholder="Comma-separated interests" />
+      ) : profile.interests?.length > 0 ? (
+        <div className="flex flex-wrap gap-3">
+          {profile.interests.map((i) => <SkillBadge key={i} name={i} className="!px-4 !py-2 !text-sm" />)}
+        </div>
+      ) : (
+        <EmptyState icon={<Sparkles size={32} />} title="No interests added" description="Interests give others a glimpse of who you are." className="!py-8" />
+      )}
+    </section>
+  );
+
+  const skillsTaughtSection = (
+    <section>
+      <SectionHeader icon={<BookOpen size={18} className="text-brand-500 dark:text-brand-400" />} chipClass="bg-brand-100 dark:bg-brand-900/30" title="Skills Taught" count={profile.skills_teaching.length} />
+      {profile.skills_teaching.length === 0 ? (
+        <EmptyState
+          icon={<BookOpen size={32} />}
+          title="No teaching skills listed"
+          description={isOwnProfile ? "Add skills you can teach from the Skills page to start receiving requests." : "This member hasn't listed any teaching skills yet."}
+          className="!py-10"
+        />
+      ) : (
+        <div className="flex flex-col gap-6">
+          {profile.skills_teaching.map((s) => (
+            <SkillCard key={s.skill_name} skill={s} reviews={profile.reviews || []} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+
+  const skillsLearningSection = (
+    <section>
+      {isOwnProfile ? (
+        <>
+          <SectionHeader icon={<GraduationCap size={18} className="text-mint-500 dark:text-mint-400" />} chipClass="bg-mint-100 dark:bg-mint-900/30" title="Skills to Learn" count={profile.skills_learning.length} />
+          {profile.skills_learning.length > 0 ? (
+            <Card className="p-5 sm:p-6 border-l-4 border-l-mint-200 dark:border-l-mint-800">
+              <div className="divide-y divide-stone-100 dark:divide-stone-700/40">
+                {profile.skills_learning.map((name) => {
+                  const p = learningProgress.find((pr) => pr.skill_name.toLowerCase() === name.toLowerCase());
+                  const started = startedSkills.some((s) => s.toLowerCase() === name.toLowerCase());
+                  const sessions = p?.sessions_completed_for_this_skill || 0;
+                  return (
+                    <div key={name} className="py-4 first:pt-0 last:pb-0 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-mint-100 dark:bg-mint-900/30 flex items-center justify-center text-mint-600 dark:text-mint-400 flex-shrink-0">
+                          <GraduationCap size={18} />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-stone-900 dark:text-stone-100">{name}</p>
+                          <p className="text-xs text-stone-400 dark:text-stone-500">{started ? "Learning in progress" : "Not started yet"}</p>
+                        </div>
+                      </div>
+                      {started ? (
+                        <span className="inline-flex items-center gap-1.5 text-xs font-medium rounded-full bg-mint-50 dark:bg-mint-900/30 text-mint-700 dark:text-mint-400 border border-mint-100 dark:border-mint-800/60 px-3 py-1.5">
+                          <Calendar size={12} />
+                          {sessions} session{sessions !== 1 ? "s" : ""} completed
+                        </span>
+                      ) : (
+                        <Link to={`/discover?q=${encodeURIComponent(name)}`} className="inline-flex items-center gap-1 text-xs font-medium text-brand-600 dark:text-brand-400 hover:underline">
+                          Find a teacher
+                        </Link>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          ) : (
+            <EmptyState icon={<GraduationCap size={32} />} title="Nothing in progress" description="Pick a new skill to start learning and track your sessions." className="!py-8" />
+          )}
+        </>
+      ) : (
+        <>
+          <SectionHeader icon={<Sparkles size={18} className="text-violet-500 dark:text-violet-400" />} chipClass="bg-violet-100 dark:bg-violet-900/30" title="Can Learn From Me" count={profile.skills_they_can_teach?.length || 0} />
+          {(profile.skills_they_can_teach?.length || 0) > 0 ? (
+            <Card className="p-5 sm:p-6 border-l-4 border-l-violet-200 dark:border-l-violet-800">
+              <p className="text-xs text-stone-400 dark:text-stone-500 mb-4">Ask {profile.name.split(" ")[0]} to teach you any of these:</p>
+              <div className="flex flex-wrap gap-3">
+                {profile.skills_they_can_teach.map((s) => <SkillBadge key={s} name={s} className="!px-4 !py-2 !text-sm" />)}
+              </div>
+            </Card>
+          ) : (
+            <EmptyState icon={<Sparkles size={32} />} title="No teachable skills" description={`${profile.name.split(" ")[0]} hasn't listed skills to teach yet.`} className="!py-8" />
+          )}
+        </>
+      )}
+    </section>
+  );
+
+  const availabilitySection = (
+    <section>
+      <SectionHeader icon={<CalendarDays size={18} className="text-emerald-500 dark:text-emerald-400" />} chipClass="bg-emerald-100 dark:bg-emerald-900/30" title="Availability" count={profile.availability?.length || 0} />
+      {profile.availability?.length > 0 ? (
+        <AvailabilityGrid availability={profile.availability} />
+      ) : (
+        <EmptyState icon={<CalendarDays size={32} />} title="No availability set" description="Weekly availability helps learners know when they can book a session." className="!py-8" />
+      )}
+    </section>
+  );
+
+  const reviewsSection = (
+    <section>
+      <SectionHeader icon={<MessageSquare size={18} className="text-amber-500 dark:text-amber-400" />} chipClass="bg-amber-100 dark:bg-amber-900/30" title="Reviews" count={profile.reviews?.length || 0} />
+      {profile.reviews?.length > 0 ? (
+        <div className="flex flex-col gap-6">
+          {profile.reviews.map((r, i) => (
+            <Card key={i} className="p-5 sm:p-6 border border-stone-100 dark:border-stone-700/50 border-l-4 border-l-amber-200 dark:border-l-amber-800 bg-gradient-to-br from-white to-amber-50/40 dark:from-stone-900 dark:to-amber-900/10">
+              <div className="flex items-start gap-4">
+                <Avatar src={r.from_user_photo} name={r.from_user_name} size="md" />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="text-sm font-semibold text-stone-900 dark:text-stone-100">{r.from_user_name}</p>
+                      <p className="text-xs text-stone-400 dark:text-stone-500">
+                        {new Date(r.created_at).toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" })}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <StarRating rating={r.rating} />
+                      <span className="text-xs font-medium text-stone-500 dark:text-stone-400">{r.rating}/5</span>
+                    </div>
+                  </div>
+                  <div className="mt-3"><SkillBadge name={r.skill} /></div>
+                  {r.feedback_text ? (
+                    <p className="mt-3 text-sm text-stone-600 dark:text-stone-300 leading-relaxed">&ldquo;{r.feedback_text}&rdquo;</p>
+                  ) : (
+                    <p className="mt-3 text-sm text-stone-400 dark:text-stone-500 italic">No written feedback.</p>
+                  )}
+                </div>
+              </div>
+            </Card>
+          ))}
+        </div>
+      ) : (
+        <EmptyState icon={<MessageSquare size={32} />} title="No reviews yet" description="Reviews will appear here once this member completes a session." className="!py-10" />
+      )}
+    </section>
+  );
+
+  const skillsManageCard = editing ? (
+    <Card className="p-5 bg-brand-50 dark:bg-brand-900/20 border-brand-200 dark:border-brand-800">
+      <p className="text-sm text-brand-800 dark:text-brand-300 mb-2">Manage your teaching and learning skills separately.</p>
+      <Link to="/skills" className="text-sm text-brand-600 dark:text-brand-400 font-semibold hover:underline">Go to Skills page &rarr;</Link>
+    </Card>
+  ) : null;
+
+  const resumeSection = editing ? (
+    <section>
+      <SectionHeader icon={<FileText size={18} className="text-brand-500 dark:text-brand-400" />} chipClass="bg-brand-100 dark:bg-brand-900/30" title="Resume" />
+      {profile.resume_url ? (
+        <Card className="p-5 space-y-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-xl bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center text-brand-500 shrink-0">
+              <FileText size={20} />
+            </div>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">Current Resume</p>
+              <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View uploaded file</a>
+            </div>
+          </div>
+          <div className="flex gap-2 flex-wrap">
+            <label className="btn-secondary !py-1.5 !px-3 !text-xs cursor-pointer">
+              {resumeUploading ? "Uploading..." : "Replace Resume"}
+              <input type="file" accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" className="hidden" disabled={resumeUploading} onChange={(e) => { const f = e.target.files?.[0]; if (f) handleResumeUpload(f); }} />
+            </label>
+            <Button variant="danger" size="sm" onClick={handleResumeRemove} loading={resumeUploading}>Remove Resume</Button>
+          </div>
+          {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400">{resumeError}</p>}
+        </Card>
+      ) : (
+        <Card className="p-5">
+          <p className="text-sm text-stone-500 dark:text-stone-400 mb-3">No resume uploaded yet. Upload a PDF or DOCX to unlock skill analysis and quizzes.</p>
+          <label className="btn-secondary !py-1.5 !px-3 !text-xs cursor-pointer inline-flex">
+            {resumeUploading ? "Uploading..." : "Upload Resume"}
+            <input type="file" accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" className="hidden" disabled={resumeUploading} onChange={(e) => { const f = e.target.files?.[0]; if (f) handleResumeUpload(f); }} />
+          </label>
+          {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{resumeError}</p>}
+        </Card>
+      )}
+    </section>
+  ) : profile.resume_url ? (
+    <section>
+      <SectionHeader icon={<FileText size={18} className="text-brand-500 dark:text-brand-400" />} chipClass="bg-brand-100 dark:bg-brand-900/30" title="Resume" />
+      <Card className="p-5">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center text-brand-500 shrink-0">
+            <FileText size={20} />
+          </div>
+          <div className="min-w-0 flex-1">
+            <p className="text-sm font-medium text-stone-900 dark:text-stone-100">Resume uploaded</p>
+            <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View file</a>
+          </div>
+          {isOwnProfile && <Link to="/resume-analyser" className="btn-primary !py-1.5 !px-3 !text-xs">Analyze Resume</Link>}
+        </div>
+      </Card>
+    </section>
+  ) : null;
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-start gap-5">
-        <div className="relative">
-          {editing ? (
-            <div
-              onDrop={handlePhotoDrop}
-              onDragOver={handlePhotoDragOver}
-              onDragLeave={handlePhotoDragLeave}
-              onClick={() => fileInputRef.current?.click()}
-              className={`w-20 h-20 rounded-full flex items-center justify-center ring-4 cursor-pointer transition-all overflow-hidden ${
-                dragOver ? "ring-brand-400 ring-offset-2 bg-brand-50 dark:bg-brand-900/30" : "ring-brand-50 bg-brand-100 dark:bg-brand-900/20"
-              }`}
-            >
-              {editPhotoPreview ? (
-                <img src={editPhotoPreview} alt="Preview" className="w-full h-full object-cover" />
-              ) : profile.profile_photo ? (
-                <img src={profile.profile_photo} alt={profile.name} className="w-full h-full object-cover" />
+    <div className="space-y-8">
+      {/* ===== Header / Hero ===== */}
+      <section className="overflow-hidden rounded-3xl bg-white dark:bg-stone-900 shadow-premium border border-stone-100 dark:border-stone-700/50 animate-fade-in">
+        {/* Cover banner */}
+        <div className="relative h-28 sm:h-36 bg-gradient-to-br from-indigo-600 via-brand-500 to-violet-500 overflow-hidden">
+          <div className="absolute inset-0 opacity-40" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.25) 1px, transparent 1px)", backgroundSize: "20px 20px" }} />
+          <div className="absolute top-[-40px] right-[-40px] w-[200px] h-[200px] bg-white/10 rounded-full blur-xl" />
+          <div className="absolute bottom-[-60px] right-[140px] w-[120px] h-[120px] bg-white/5 rounded-full blur-xl" />
+          <div className="absolute top-[20px] right-[300px] w-[60px] h-[60px] bg-white/10 rounded-full blur-xl" />
+          <div className="absolute left-8 bottom-0 translate-y-1/3 w-28 h-28 rounded-full bg-white/20 blur-2xl" />
+          <div className="absolute -bottom-px inset-x-0 h-5 bg-gradient-to-t from-white dark:from-stone-900 to-transparent" />
+
+          {isOwnProfile && (
+            <div className="absolute top-4 right-4 flex items-center gap-2">
+              {editing ? (
+                <>
+                  <Button variant="ghost" size="sm" onClick={() => setEditing(false)} className="!bg-white/85 dark:!bg-stone-800/85 backdrop-blur !text-stone-700 dark:!text-stone-200 hover:!bg-white dark:hover:!bg-stone-700">Cancel</Button>
+                  <Button variant="primary" size="sm" onClick={handleSaveProfile} loading={editSaving}>{editSaving ? "Saving..." : "Save Changes"}</Button>
+                </>
               ) : (
-                <User size={48} className="text-stone-300 dark:text-stone-600" />
+                <Button variant="secondary" size="sm" onClick={startEditing} className="!bg-white/85 dark:!bg-stone-800/85 backdrop-blur !text-stone-800 dark:!text-stone-100 hover:!bg-white dark:hover:!bg-stone-700 !shadow-lg">
+                  <Pencil size={14} />
+                  Edit Profile
+                </Button>
               )}
-              <input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhotoSelect} className="hidden" />
-            </div>
-          ) : (
-            <Avatar src={profile.profile_photo} name={profile.name} size="xl" className="ring-4 ring-brand-50 dark:ring-brand-900/30" />
-          )}
-          {editing && (
-            <div className="absolute -bottom-1 -right-1 flex flex-col items-center">
-              <label className="bg-brand-500 text-white rounded-full w-8 h-8 flex items-center justify-center cursor-pointer hover:bg-brand-600 transition shadow-md">
-                <Camera size={20} />
-                <input type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhotoSelect} className="hidden" />
-              </label>
             </div>
           )}
         </div>
-        <div className="flex-1">
-          {editing ? (
-            <div className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <Input value={editForm.first_name} onChange={(e) => setEditForm((f) => ({ ...f, first_name: e.target.value }))} placeholder="First name" label="First Name" />
-                <Input value={editForm.last_name} onChange={(e) => setEditForm((f) => ({ ...f, last_name: e.target.value }))} placeholder="Last name" label="Last Name" />
-              </div>
-              <Input value={editForm.location} onChange={(e) => setEditForm((f) => ({ ...f, location: e.target.value }))} placeholder="Location" label="Location" />
-              <Select value={editForm.experience_level} onChange={(e) => setEditForm((f) => ({ ...f, experience_level: e.target.value }))} label="Experience Level">
-                {EXPERIENCE_LEVELS.map((l) => <option key={l} value={l}>{l}</option>)}
-              </Select>
+
+        {/* Avatar + identity */}
+        <div className="px-5 sm:px-8 pb-6">
+          <div className="flex flex-col sm:flex-row gap-4 sm:items-end">
+            <div className="relative flex-shrink-0 self-start -mt-10 sm:-mt-14">
+              {editing ? (
+                <div
+                  onDrop={handlePhotoDrop}
+                  onDragOver={handlePhotoDragOver}
+                  onDragLeave={handlePhotoDragLeave}
+                  onClick={() => fileInputRef.current?.click()}
+                  className={`w-24 h-24 rounded-full flex items-center justify-center ring-4 ring-white dark:ring-stone-900 cursor-pointer transition-all overflow-hidden shadow-lg ${
+                    dragOver ? "ring-brand-400 ring-offset-2 bg-brand-50 dark:bg-brand-900/30" : "bg-brand-100 dark:bg-brand-900/20"
+                  }`}
+                >
+                  {editPhotoPreview ? (
+                    <img src={editPhotoPreview} alt="Preview" className="w-full h-full object-cover" />
+                  ) : profile.profile_photo ? (
+                    <img src={profile.profile_photo} alt={profile.name} className="w-full h-full object-cover" />
+                  ) : (
+                    <User size={48} className="text-stone-300 dark:text-stone-600" />
+                  )}
+                  <input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhotoSelect} className="hidden" />
+                </div>
+              ) : (
+                <div className="p-[3px] rounded-full bg-gradient-to-tr from-brand-500 via-violet-400 to-coral-400 shadow-lg shadow-brand-500/30 ring-4 ring-white/70 dark:ring-stone-900/70">
+                  <div className="p-1 rounded-full bg-white dark:bg-stone-900">
+                    <Avatar src={profile.profile_photo} name={profile.name} size="2xl" />
+                  </div>
+                </div>
+              )}
+              {editing && (
+                <div className="absolute -bottom-1 -right-1">
+                  <label className="bg-brand-500 text-white rounded-full w-9 h-9 flex items-center justify-center cursor-pointer hover:bg-brand-600 transition shadow-md">
+                    <Camera size={20} />
+                    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhotoSelect} className="hidden" />
+                  </label>
+                </div>
+              )}
             </div>
-          ) : (
-            <>
-              <h1 className="font-display text-2xl font-bold text-stone-900 dark:text-stone-100">{profile.name}</h1>
-              <p className="text-stone-500 dark:text-stone-400 text-sm">{profile.location}</p>
-              <div className="flex items-center gap-2 mt-2">
-                <StatusBadge status={profile.experience_level} />
-              </div>
-            </>
-          )}
-        </div>
-        {isOwnProfile && !editing && <Button variant="secondary" size="sm" onClick={startEditing}>Edit profile</Button>}
-        {isOwnProfile && editing && (
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={() => setEditing(false)}>Cancel</Button>
-            <Button variant="primary" size="sm" onClick={handleSaveProfile} loading={editSaving}>{editSaving ? "Saving..." : "Save"}</Button>
+
+            <div className="flex-1 min-w-0 pb-0.5">
+              {editing ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4 sm:mt-1">
+                  <Input value={editForm.first_name} onChange={(e) => setEditForm((f) => ({ ...f, first_name: e.target.value }))} placeholder="First name" label="First Name" />
+                  <Input value={editForm.last_name} onChange={(e) => setEditForm((f) => ({ ...f, last_name: e.target.value }))} placeholder="Last name" label="Last Name" />
+                  <Input value={editForm.location} onChange={(e) => setEditForm((f) => ({ ...f, location: e.target.value }))} placeholder="Location" label="Location" />
+                  <Select value={editForm.experience_level} onChange={(e) => setEditForm((f) => ({ ...f, experience_level: e.target.value }))} label="Experience Level">
+                    {EXPERIENCE_LEVELS.map((l) => <option key={l} value={l}>{l}</option>)}
+                  </Select>
+                </div>
+              ) : (
+                <div className="mt-4 sm:mt-1">
+                  <h1 className="font-display text-2xl sm:text-3xl font-bold text-stone-900 dark:text-stone-100 flex flex-wrap items-center gap-2 drop-shadow-sm">
+                    {profile.name}
+                    {profile.experience_level && <StatusBadge status={profile.experience_level} />}
+                  </h1>
+                  {hasLocation ? (
+                    <p className="inline-flex items-center gap-1.5 text-sm text-stone-500 dark:text-stone-400 mt-1">
+                      <MapPin size={16} className="text-brand-500 dark:text-brand-400" />
+                      {locationValue}
+                    </p>
+                  ) : (
+                    <p className="inline-flex items-center gap-1.5 text-sm text-stone-400 dark:text-stone-500 mt-1">
+                      <MapPin size={16} className="text-stone-300 dark:text-stone-600" />
+                      Location not set
+                    </p>
+                  )}
+                  {profile.bio && (
+                    <p className="text-sm text-stone-600 dark:text-stone-300 leading-relaxed mt-3 max-w-2xl">{profile.bio}</p>
+                  )}
+
+                  {(profile.github_url || profile.linkedin_url || profile.portfolio_url) && (
+                    <div className="flex items-center gap-3 mt-3">
+                      <span className="text-xs font-semibold uppercase tracking-wide text-stone-400 dark:text-stone-500">
+                        Connect
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {profile.github_url && (
+                          <a
+                            href={profile.github_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label="GitHub"
+                            title="GitHub"
+                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-stone-900 transition-colors duration-200"
+                          >
+                            <GitHubIcon className="w-[18px] h-[18px]" />
+                          </a>
+                        )}
+                        {profile.linkedin_url && (
+                          <a
+                            href={profile.linkedin_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label="LinkedIn"
+                            title="LinkedIn"
+                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-[#0A66C2] transition-colors duration-200"
+                          >
+                            <LinkedInIcon className="w-[18px] h-[18px]" />
+                          </a>
+                        )}
+                        {profile.portfolio_url && (
+                          <a
+                            href={profile.portfolio_url}
+                            target="_blank"
+                            rel="noreferrer"
+                            aria-label="Portfolio / Website"
+                            title="Portfolio / Website"
+                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-brand-500 transition-colors duration-200"
+                          >
+                            <Globe className="w-[18px] h-[18px]" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-        )}
-      </div>
+
+          {editing && (
+            <div className="mt-4 space-y-4">
+              <Textarea value={editForm.bio} onChange={(e) => setEditForm((f) => ({ ...f, bio: e.target.value }))} rows={3} placeholder="Tell others about yourself..." label="Bio" />
+              <div>
+                <p className="block text-sm font-medium text-stone-700 dark:text-stone-300 mb-1.5">
+                  Professional links <span className="text-stone-400 font-normal">(optional)</span>
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <Input value={editForm.github_url} onChange={(e) => setEditForm((f) => ({ ...f, github_url: e.target.value }))} placeholder="https://github.com/yourname" label="GitHub URL" />
+                  <Input value={editForm.linkedin_url} onChange={(e) => setEditForm((f) => ({ ...f, linkedin_url: e.target.value }))} placeholder="https://linkedin.com/in/yourname" label="LinkedIn URL" />
+                  <Input value={editForm.portfolio_url} onChange={(e) => setEditForm((f) => ({ ...f, portfolio_url: e.target.value }))} placeholder="https://yourportfolio.com" label="Portfolio / Website" />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      <div className="h-px bg-gradient-to-r from-transparent via-brand-300/50 dark:via-brand-600/40 to-transparent" aria-hidden="true" />
 
       {editing && editError && <div className="bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-sm px-3 py-2 rounded-xl">{editError}</div>}
 
-      {/* Bio */}
-      {(profile.bio || editing) && (
-        <section>
-          <h2 className="text-label mb-2">About</h2>
-          {editing ? <Textarea value={editForm.bio} onChange={(e) => setEditForm((f) => ({ ...f, bio: e.target.value }))} rows={3} placeholder="Tell others about yourself..." /> : <p className="text-stone-600 dark:text-stone-300 text-sm leading-relaxed">{profile.bio}</p>}
-        </section>
-      )}
-
-      {/* Education */}
-      <section>
-        <h2 className="text-label mb-2">Education</h2>
-        {editing ? (
-          <div className="space-y-3">
-            {educationList.length === 0 && <p className="text-sm text-stone-400">No education details added yet.</p>}
-            {educationList.map((ed, idx) => (
-              <Card key={idx} className="p-4 space-y-2">
-                <div className="flex items-start justify-between">
-                  <p className="text-xs font-medium text-stone-500 dark:text-stone-400">Education {idx + 1}</p>
-                  <button onClick={() => removeEducationEntry(idx)} className="text-rose-400 hover:text-rose-600 text-xs transition">&times; Remove</button>
-                </div>
-                <Input value={ed.degree || ""} onChange={(e) => updateEducationField(idx, "degree", e.target.value)} placeholder="Degree / Qualification (e.g. B.Sc, MCA, Diploma)" label="Degree" />
-                <Input value={ed.institution || ""} onChange={(e) => updateEducationField(idx, "institution", e.target.value)} placeholder="Institution name (e.g. MIT, IIT Delhi)" label="Institution" />
-                <Input value={ed.field_of_study || ""} onChange={(e) => updateEducationField(idx, "field_of_study", e.target.value)} placeholder="Field of study (e.g. Computer Science)" label="Field of Study" />
-                <Input type="number" value={ed.year_of_completion || ""} onChange={(e) => updateEducationField(idx, "year_of_completion", e.target.value ? parseInt(e.target.value) : null)} placeholder="Year of completion (e.g. 2023)" label="Year of Completion" min="1950" max="2099" />
-              </Card>
-            ))}
-            <Button variant="secondary" size="sm" onClick={addEducationEntry}>+ Add education</Button>
-          </div>
-        ) : (
-          educationList.length > 0 ? (
-            <div className="space-y-2">
-              {educationList.map((ed, idx) => (
-                <Card key={idx} className="p-3">
-                  <div className="flex items-start gap-3">
-                    <div className="w-8 h-8 rounded-lg bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center text-brand-500 shrink-0 mt-0.5">
-                      <GraduationCap size={20} />
-                    </div>
-                    <div>
-                      {ed.degree && <p className="text-sm font-medium text-stone-900 dark:text-stone-100">{ed.degree}</p>}
-                      {ed.field_of_study && <p className="text-xs text-stone-600 dark:text-stone-400">{ed.field_of_study}</p>}
-                      {ed.institution && <p className="text-xs text-stone-500 dark:text-stone-500">{ed.institution}</p>}
-                      {ed.year_of_completion && <p className="text-xs text-stone-400 dark:text-stone-500">Completed {ed.year_of_completion}</p>}
-                    </div>
-                  </div>
-                </Card>
-              ))}
-            </div>
-          ) : <p className="text-sm text-stone-400 dark:text-stone-500">No education details provided.</p>
-        )}
+      {/* ===== Stats row ===== */}
+      <section className="animate-slide-up" style={{ animationDelay: "0.05s" }}>
+        <div className="grid gap-4 grid-cols-2 lg:grid-cols-4">
+          <StatCard icon={<BookOpen size={24} className="text-brand-600 dark:text-brand-400" />} bg="bg-brand-100 dark:bg-brand-900/30" label="Skills Taught" value={profile.skills_teaching.length} />
+          <StatCard icon={<GraduationCap size={24} className="text-mint-600 dark:text-mint-400" />} bg="bg-mint-100 dark:bg-mint-900/30" label="Learning" value={profile.skills_learning.length} />
+          <StatCard icon={<Calendar size={24} className="text-coral-600 dark:text-coral-400" />} bg="bg-coral-100 dark:bg-coral-900/30" label="Sessions Taught" value={totalSessions} />
+          <StatCard icon={<Star size={24} className="text-amber-600 dark:text-amber-400" />} bg="bg-amber-100 dark:bg-amber-900/30" label="Rating" value={avgRating ? avgRating.toFixed(1) : "—"} caption={avgRating ? "avg across skills" : "no ratings yet"} />
+        </div>
       </section>
 
-      {/* Interests */}
-      {(profile.interests?.length > 0 || editing) && (
-        <section>
-          <h2 className="text-label mb-2">Interests</h2>
-          {editing ? <Input value={editForm.interests} onChange={(e) => setEditForm((f) => ({ ...f, interests: e.target.value }))} placeholder="Comma-separated interests" /> : (
-            <div className="flex flex-wrap gap-2">{profile.interests.map((i) => <span key={i} className="text-sm bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 px-3 py-1 rounded-full">{i}</span>)}</div>
-          )}
-        </section>
-      )}
-
-      {editing && (
-        <Card className="p-4 bg-brand-50 dark:bg-brand-900/20 border-brand-200 dark:border-brand-800">
-          <p className="text-sm text-brand-800 dark:text-brand-300 mb-2">Manage your teaching and learning skills separately.</p>
-          <Link to="/skills" className="text-sm text-brand-600 dark:text-brand-400 font-semibold hover:underline">Go to Skills page &rarr;</Link>
-        </Card>
-      )}
-
-      {/* Resume */}
-      {editing ? (
-        <section>
-          <h2 className="text-label mb-2">Resume</h2>
-          {profile.resume_url ? (
-            <Card className="p-4 space-y-3">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center text-brand-500 shrink-0">
-                  <FileText size={20} />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">Current Resume</p>
-                  <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View uploaded file</a>
-                </div>
-              </div>
-              <div className="flex gap-2">
-                <label className="btn-secondary !py-1.5 !px-3 !text-xs cursor-pointer">
-                  {resumeUploading ? "Uploading..." : "Replace Resume"}
-                  <input type="file" accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" className="hidden" disabled={resumeUploading} onChange={(e) => { const f = e.target.files?.[0]; if (f) handleResumeUpload(f); }} />
-                </label>
-                <Button variant="danger" size="sm" onClick={handleResumeRemove} loading={resumeUploading}>Remove Resume</Button>
-              </div>
-              {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400">{resumeError}</p>}
-            </Card>
-          ) : (
-            <Card className="p-4">
-              <p className="text-sm text-stone-500 dark:text-stone-400 mb-3">No resume uploaded yet. Upload a PDF or DOCX to unlock skill analysis and quizzes.</p>
-              <label className="btn-secondary !py-1.5 !px-3 !text-xs cursor-pointer inline-flex">
-                {resumeUploading ? "Uploading..." : "Upload Resume"}
-                <input type="file" accept=".pdf,.docx,.doc,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword" className="hidden" disabled={resumeUploading} onChange={(e) => { const f = e.target.files?.[0]; if (f) handleResumeUpload(f); }} />
-              </label>
-              {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{resumeError}</p>}
-            </Card>
-          )}
-        </section>
-      ) : profile.resume_url ? (
-        <section>
-          <h2 className="text-label mb-2">Resume</h2>
-          <Card className="p-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-brand-50 dark:bg-brand-900/30 flex items-center justify-center text-brand-500 shrink-0">
-                <FileText size={20} />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-sm font-medium text-stone-900 dark:text-stone-100">Resume uploaded</p>
-                <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View file</a>
-              </div>
-              {isOwnProfile && <Link to="/resume-analyser" className="btn-primary !py-1.5 !px-3 !text-xs">Analyze Resume</Link>}
-            </div>
-          </Card>
-        </section>
-      ) : null}
-
-      {/* They can teach you */}
+      {/* ===== Request CTA (someone else's profile) ===== */}
       {canRequest && (
-        <Card className="p-5 bg-gradient-to-br from-mint-50 to-mint-100/50 dark:from-mint-900/20 dark:to-mint-900/10 border-mint-200 dark:border-mint-800">
-          <h3 className="text-sm font-semibold text-mint-800 dark:text-mint-300 mb-2">They can teach you:</h3>
-          <div className="flex flex-wrap gap-2 mb-3">
-            {profile.skills_they_can_teach.map((s) => <SkillBadge key={s} name={s} />)}
-          </div>
-          {profile.request_status === "pending" ? (
-            cancelConfirm ? (
-              <div className="flex items-center gap-2">
-                <span className="text-sm text-stone-500 dark:text-stone-400">Cancel this request?</span>
-                <Button variant="danger" size="sm" onClick={handleCancelRequest} loading={cancelling}>{cancelling ? "Cancelling..." : "Yes, cancel"}</Button>
-                <Button variant="ghost" size="sm" onClick={() => setCancelConfirm(false)}>No</Button>
+        <section className="animate-slide-up" style={{ animationDelay: "0.1s" }}>
+          <Card className="p-5 sm:p-6 bg-gradient-to-br from-mint-50 to-mint-100/50 dark:from-mint-900/20 dark:to-mint-900/10 border-mint-200 dark:border-mint-800">
+            <div className="flex items-start gap-3 mb-3">
+              <div className="w-10 h-10 rounded-xl bg-mint-100 dark:bg-mint-900/30 flex items-center justify-center text-mint-600 dark:text-mint-400 flex-shrink-0">
+                <Sparkles size={20} />
+              </div>
+              <div>
+                <h3 className="text-sm font-semibold text-mint-800 dark:text-mint-300">They can teach you:</h3>
+                <p className="text-xs text-mint-700/70 dark:text-mint-400/70 mt-0.5">Send a request to start learning together.</p>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-2 mb-3">
+              {profile.skills_they_can_teach.map((s) => <SkillBadge key={s} name={s} />)}
+            </div>
+            {profile.request_status === "pending" ? (
+              cancelConfirm ? (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm text-stone-500 dark:text-stone-400">Cancel this request?</span>
+                  <Button variant="danger" size="sm" onClick={handleCancelRequest} loading={cancelling}>{cancelling ? "Cancelling..." : "Yes, cancel"}</Button>
+                  <Button variant="ghost" size="sm" onClick={() => setCancelConfirm(false)}>No</Button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-3 flex-wrap">
+                  <p className="text-sm text-amber-700 dark:text-amber-400 font-medium">Request pending</p>
+                  <button
+                    onClick={() => setCancelConfirm(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-500 dark:text-stone-400 hover:border-rose-300 hover:text-rose-600 dark:hover:border-rose-700 dark:hover:text-rose-400 transition-colors"
+                  >
+                    <X size={18} />
+                    Cancel
+                  </button>
+                </div>
+              )
+            ) : profile.request_status === "accepted" ? (
+              <div className="flex items-center gap-3 flex-wrap">
+                <p className="text-sm text-mint-700 dark:text-mint-400 font-medium">Connected!</p>
+                <Button variant="success" size="sm" onClick={handleStartChat}>Start Chat</Button>
               </div>
             ) : (
-              <div className="flex items-center gap-3">
-                <p className="text-sm text-amber-700 dark:text-amber-400 font-medium">Request pending</p>
-                <button
-                  onClick={() => setCancelConfirm(true)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-stone-200 dark:border-stone-700 text-stone-500 dark:text-stone-400 hover:border-rose-300 hover:text-rose-600 dark:hover:border-rose-700 dark:hover:text-rose-400 transition-colors"
-                >
-                  <X size={18} />
-                  Cancel
-                </button>
+              <div className="flex flex-wrap gap-2 items-center">
+                <Select value={requestSkill} onChange={(e) => setRequestSkill(e.target.value)} className="!bg-white dark:!bg-stone-800 min-w-0 flex-1">
+                  {profile.skills_they_can_teach.map((s) => <option key={s} value={s}>{s}</option>)}
+                </Select>
+                <Button variant="primary" size="sm" onClick={handleSendRequest} loading={requesting}>{requesting ? "Sending..." : "Send Request"}</Button>
               </div>
-            )
-          ) : profile.request_status === "accepted" ? (
-            <div className="flex items-center gap-3">
-              <p className="text-sm text-mint-700 dark:text-mint-400 font-medium">Connected!</p>
-              <Button variant="success" size="sm" onClick={handleStartChat}>Start Chat</Button>
-            </div>
-          ) : (
-            <div className="flex gap-2 items-center">
-              <Select value={requestSkill} onChange={(e) => setRequestSkill(e.target.value)} className="!bg-white dark:!bg-stone-800">
-                {profile.skills_they_can_teach.map((s) => <option key={s} value={s}>{s}</option>)}
-              </Select>
-              <Button variant="primary" size="sm" onClick={handleSendRequest} loading={requesting}>{requesting ? "Sending..." : "Send Request"}</Button>
-            </div>
-          )}
-          {requestMsg && <p className={`text-xs mt-2 ${requestMsg.includes("sent") ? "text-mint-600" : "text-rose-600"}`}>{requestMsg}</p>}
-        </Card>
-      )}
-
-      {/* Skills Teaching */}
-      <section>
-        <h2 className="text-label mb-3">Skills Taught</h2>
-        {profile.skills_teaching.length === 0 ? <p className="text-sm text-stone-400 dark:text-stone-500">No teaching skills listed.</p> : (
-          <div className="space-y-4">
-            {profile.skills_teaching.map((s) => {
-              const skillReviews = (profile.reviews || []).filter((r) => r.skill === s.skill_name);
-              return (
-                <Card key={s.skill_name} className="p-4 relative overflow-hidden">
-                  <div className="absolute top-0 left-0 w-1 h-full bg-gradient-to-b from-brand-400 to-brand-500" />
-                  <div className="pl-2">
-                    <div className="flex items-start justify-between mb-2">
-                      <SkillBadge name={s.skill_name} />
-                      <div className="flex items-center gap-2 text-xs text-stone-500 dark:text-stone-400">
-                        {s.rating_avg != null && <span className="text-amber-600 font-medium"><Star size={14} className="text-amber-400 fill-amber-400" /> {s.rating_avg.toFixed(1)}/5</span>}
-                        <span>{s.sessions_taught} session{s.sessions_taught !== 1 ? "s" : ""}</span>
-                      </div>
-                    </div>
-                    {s.rating_avg != null && (
-                      <div className="flex items-center gap-2 mb-2">
-                        <StarRating rating={s.rating_avg} />
-                        <span className="text-xs text-stone-400 dark:text-stone-500">({skillReviews.length} review{skillReviews.length !== 1 ? "s" : ""})</span>
-                      </div>
-                    )}
-                    {s.demo_video_url && (
-                      <div className="mb-2"><p className="text-xs text-stone-400 dark:text-stone-500 mb-1">Demo Video</p><video src={s.demo_video_url} controls className="w-full max-h-64 rounded-xl bg-black" /></div>
-                    )}
-                    <CertificateLinks certs={s.certificates} label="Certificates" />
-                    <CertificateLinks certs={s.experience_certificates} label="Experience Certificates" />
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      {/* Skills Learning */}
-      {profile.skills_learning.length > 0 && (
-        <section>
-          <h2 className="text-label mb-3">Skills to Learn</h2>
-          <div className="flex flex-wrap gap-2">{profile.skills_learning.map((s) => <SkillBadge key={s} name={s} />)}</div>
+            )}
+            {requestMsg && <p className={`text-xs mt-2 ${requestMsg.includes("sent") ? "text-mint-600" : "text-rose-600"}`}>{requestMsg}</p>}
+          </Card>
         </section>
       )}
 
-      {/* Availability */}
-      {profile.availability?.length > 0 && (
-        <section>
-          <h2 className="text-label mb-3">Availability</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {profile.availability.map((a, i) => (
-              <Card key={i} className="px-3 py-2">
-                <span className="text-sm font-medium text-stone-900 dark:text-stone-100">{a.day}</span>
-                <span className="text-stone-500 dark:text-stone-400 text-sm ml-2">{a.start_time} - {a.end_time}</span>
-              </Card>
-            ))}
+      {/* ===== Two-column content layout ===== */}
+      {editing ? (
+        <div className="space-y-8">
+          {educationSection}
+          {interestsSection}
+          {skillsManageCard}
+          {resumeSection}
+          {skillsTaughtSection}
+          {skillsLearningSection}
+          {availabilitySection}
+          {reviewsSection}
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.9fr)_minmax(0,1fr)] gap-8 items-start">
+          {/* ===== LEFT / MAIN COLUMN (~65%) ===== */}
+          <div className="space-y-8 min-w-0">
+            {skillsTaughtSection}
+            {skillsLearningSection}
+            {reviewsSection}
           </div>
-        </section>
-      )}
 
-      {/* Reviews */}
-      {profile.reviews?.length > 0 && (
-        <section>
-          <h2 className="text-label mb-3">Reviews ({profile.reviews.length})</h2>
-          <div className="space-y-3">
-            {profile.reviews.map((r, i) => (
-              <Card key={i} className="p-4">
-                <div className="flex items-center gap-2 mb-1">
-                  <Avatar src={r.from_user_photo} name={r.from_user_name} size="xs" />
-                  <span className="text-sm font-medium text-stone-900 dark:text-stone-100">{r.from_user_name}</span>
-                  <Badge>{r.skill}</Badge>
-                  <div className="ml-auto flex items-center gap-1">
-                    <StarRating rating={r.rating} />
-                    <span className="text-xs text-stone-400 ml-1">{r.rating}/5</span>
-                  </div>
-                </div>
-                {r.feedback_text && <p className="text-sm text-stone-600 dark:text-stone-300 mt-1 ml-8">{r.feedback_text}</p>}
-                <p className="text-[10px] text-stone-400 mt-1 ml-8">{new Date(r.created_at).toLocaleDateString()}</p>
-              </Card>
-            ))}
+          {/* ===== RIGHT / SIDE COLUMN (~35%) ===== */}
+          <div className="space-y-8 min-w-0">
+            {educationSection}
+            {interestsSection}
+            {availabilitySection}
+            {resumeSection}
           </div>
-        </section>
+        </div>
       )}
     </div>
   );

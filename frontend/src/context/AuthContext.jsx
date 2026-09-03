@@ -3,6 +3,17 @@ import { api, saveToken, clearToken } from "../lib/api.js";
 
 const AuthContext = createContext(null);
 
+function clearUserCaches() {
+  try {
+    const keys = Object.keys(sessionStorage);
+    keys.forEach((k) => {
+      if (k.startsWith("user_matches_") || k.startsWith("dashboard_recs_")) {
+        sessionStorage.removeItem(k);
+      }
+    });
+  } catch {}
+}
+
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -37,6 +48,7 @@ export function AuthProvider({ children }) {
 
   function logout() {
     clearToken();
+    clearUserCaches();
     setUser(null);
   }
 
