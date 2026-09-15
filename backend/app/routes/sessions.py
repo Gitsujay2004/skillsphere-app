@@ -80,19 +80,76 @@ async def _session_dict(session: Session, user: User) -> dict:
 
 @router.get("/stats")
 async def session_stats(user: User = Depends(get_current_user)):
-    sessions_as_learner = await Session.find(
-        Session.learner_id == user.id,
-        Session.status == "completed",
-    ).to_list()
-    sessions_as_learner = [s for s in sessions_as_learner if str(s.teacher_id) != str(s.learner_id)]
+    """Per-user dashboard stats.
 
-    sessions_as_teacher = await Session.find(
-        Session.teacher_id == user.id,
-        Session.status == "completed",
-    ).to_list()
-    sessions_as_teacher = [s for s in sessions_as_teacher if str(s.teacher_id) != str(s.learner_id)]
+    Everything is scoped to the CURRENT logged-in user (``user.id``), never a
+    shared/default response. ``total_sessions_completed`` covers the user's
+    completed 1:1 sessions (created from an accepted match request) AND their
+    completed live classroom sessions, so the "Sessions" card reflects every
+    real session they participated in.
+    """
+    uid = user.id
+    uid_str = str(uid)
 
-    taught_skills = sorted({s.skill for s in sessions_as_teacher})
+    # ── 1:1 sessions (match-connection sessions) ──
+    # Match the id in BOTH its ObjectId and plain hex-string form, like
+    # _find_user_live_sessions / find_accepted_connection do: records from
+    # seed/test/migrated data sometimes persist ids as hex strings and (being
+    # a typed Beanie query) silently miss an ObjectId-only match.
+    session_collection = Session.get_motor_collection()
+    raw_sessions = [
+        doc async for doc in session_collection.find({
+            "status": "completed",
+            "$or": [
+                {"teacher_id": {"$in": [uid, uid_str]}},
+                {"learner_id": {"$in": [uid, uid_str]}},
+            ],
+        })
+    ]
+
+    sessions_as_learner = 0
+    sessions_as_teacher = 0
+    counted_session_ids = set()  # dedupe linked live sessions against these
+    for doc in raw_sessions:
+        if str(doc.get("teacher_id")) == str(doc.get("learner_id")):
+            continue  # never count a user against themselves
+        counted_session_ids.add(str(doc.get("_id")))
+        if str(doc.get("learner_id")) == uid_str:
+            sessions_as_learner += 1
+        elif str(doc.get("teacher_id")) == uid_str:
+            sessions_as_teacher += 1
+
+    taught_skills = sorted({
+        doc.get("skill") for doc in raw_sessions
+        if doc.get("skill")
+        and str(doc.get("teacher_id")) == uid_str
+        and str(doc.get("teacher_id")) != str(doc.get("learner_id"))
+    })
+
+    # ── Live classroom sessions — count the completed ones too ──
+    from app.routes.live_sessions import (
+        _compute_effective_status,
+        _decode_live_session,
+        _find_user_live_sessions,
+    )
+
+    for doc in await _find_user_live_sessions(uid):
+        ls = _decode_live_session(doc)
+        if ls is None:
+            continue
+        if str(ls.teacher_id) == str(ls.student_id):
+            continue
+        if _compute_effective_status(ls) != "completed":
+            continue
+        # A live session that is simply the delivery of an already-counted 1:1
+        # session (linked via session_id) counts once, not twice.
+        if ls.session_id is not None and str(ls.session_id) in counted_session_ids:
+            continue
+        if ls.teacher_id == uid:
+            sessions_as_teacher += 1
+            taught_skills = sorted(set(taught_skills) | {ls.skill})
+        elif ls.student_id == uid:
+            sessions_as_learner += 1
 
     from app.models.skill_progress import SkillProgress
     acquired = await SkillProgress.find(
@@ -112,11 +169,11 @@ async def session_stats(user: User = Depends(get_current_user)):
         "skills_learned": acquired_skills,
         "skills_in_progress_count": len(in_progress_skills),
         "skills_in_progress": in_progress_skills,
-        "sessions_completed_as_learner": len(sessions_as_learner),
+        "sessions_completed_as_learner": sessions_as_learner,
         "skills_taught_count": len(taught_skills),
         "skills_taught": taught_skills,
-        "sessions_completed_as_teacher": len(sessions_as_teacher),
-        "total_sessions_completed": len(sessions_as_learner) + len(sessions_as_teacher),
+        "sessions_completed_as_teacher": sessions_as_teacher,
+        "total_sessions_completed": sessions_as_learner + sessions_as_teacher,
     }
 
 
