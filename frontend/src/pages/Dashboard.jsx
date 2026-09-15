@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
@@ -255,7 +255,26 @@ export default function Dashboard() {
   const learnCount = user?.skills_learning?.length || 0;
   const learningCount = stats?.skills_in_progress_count ?? learnCount;
 
+  const userId = user?.id || "anon";
+  const prevUserIdRef = useRef(userId);
+
   useEffect(() => {
+    // Re-fetch whenever the dashboard mounts or the logged-in account
+    // switches. Per-user state is reset first so another account's numbers
+    // never linger on screen while the fresh data loads.
+    if (prevUserIdRef.current !== userId) {
+      prevUserIdRef.current = userId;
+      setStats(null);
+      setStatsLoading(true);
+      setHistory([]);
+      setHistoryLoading(true);
+      setUpcomingLive([]);
+      setUpcomingLiveLoading(true);
+      setLiveSessionsMap({});
+      setMatches([]);
+      setMatchesLoading(false);
+    }
+
     api.getSessionStats()
       .then((data) => setStats(data))
       .catch(() => {})
@@ -282,14 +301,14 @@ export default function Dashboard() {
         setLiveSessionsMap(map);
       })
       .catch(() => {});
-  }, []);
+  }, [userId]);
 
   const hasSkills = teachCount > 0 || learnCount > 0;
 
   const fetchMatches = (force = false) => {
     if (!hasSkills) return;
     setMatchesLoading(true);
-    api.findMatches(5, force)
+    api.findMatches(3, force)
       .then((data) => {
         const m = data.matches || [];
         setMatches(m);

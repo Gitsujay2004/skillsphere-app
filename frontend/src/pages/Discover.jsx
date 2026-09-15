@@ -43,7 +43,7 @@ export default function Discover() {
     if (!hasSkills) return;
     setRecsLoading(true);
     setRecsError("");
-    api.findMatches(6, force)
+    api.findMatches(3, force)
       .then((data) => {
         const matches = data.matches || [];
         setRecs(matches);
