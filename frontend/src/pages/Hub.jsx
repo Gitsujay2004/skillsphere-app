@@ -831,6 +831,7 @@ export default function Hub() {
   const hasTeaching = user?.skills_teaching?.length > 0;
   const hasLearning = user?.skills_learning?.length > 0;
   const [activeTab, setActiveTab] = useState(() => {
+    if (location.state?.tab === "teaching" || location.state?.tab === "learning") return location.state.tab;
     if (hasTeaching && !hasLearning) return "teaching";
     if (hasLearning && !hasTeaching) return "learning";
     return "teaching";

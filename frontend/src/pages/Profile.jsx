@@ -21,9 +21,11 @@ import {
   BookOpen,
   Calendar,
   Sparkles,
+  Heart,
+  Plus,
   Award,
-  Clock,
   CalendarDays,
+  CalendarPlus,
   MessageSquare,
   Pencil,
   Video,
@@ -165,40 +167,102 @@ const emptyEducation = () => ({ degree: "", institution: "", field_of_study: "",
 
 const WEEK_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 const WEEK_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const AVAILABILITY_PREVIEW_TIMES = ["08:00", "10:00", "12:00", "14:00", "16:00", "18:00"];
 
 function AvailabilityGrid({ availability }) {
+  const rows = Array.from(new Set(availability.map((a) => a.start_time))).sort();
+  const isAvailable = (day, time) =>
+    availability.some((a) => a.day?.toLowerCase() === day.toLowerCase() && a.start_time <= time && time < a.end_time);
   return (
-    <Card className="p-5 sm:p-6 border-l-4 border-l-emerald-200 dark:border-l-emerald-800">
-      <div className="grid grid-cols-[58px_1fr] gap-x-4">
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500">Day</span>
-        <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500 text-right">Time</span>
-        {WEEK_DAYS.map((day, i) => {
-          const slots = availability.filter((a) => a.day.toLowerCase() === day.toLowerCase());
-          return (
-            <Fragment key={day}>
-              <div className={`flex items-center gap-1.5 py-2.5 text-sm border-t border-stone-100 dark:border-stone-700/40 ${slots.length ? "font-semibold text-stone-800 dark:text-stone-100" : "text-stone-300 dark:text-stone-600"}`}>
-                {slots.length > 0 && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
-                {WEEK_ABBR[i]}
-              </div>
-              <div className="py-2 text-right border-t border-stone-100 dark:border-stone-700/40">
-                {slots.length > 0 ? (
-                  <div className="flex flex-col items-end gap-1.5">
-                    {slots.map((slot, j) => (
-                      <span key={j} className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 border border-emerald-100 dark:border-emerald-800/60 rounded-lg px-2 py-1 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 transition-colors">
-                        <Clock size={11} />
-                        {slot.start_time}&ndash;{slot.end_time}
-                      </span>
-                    ))}
-                  </div>
-                ) : (
-                  <span className="inline-flex items-center text-[11px] text-stone-300 dark:text-stone-600 bg-stone-50 dark:bg-stone-800/60 border border-stone-100 dark:border-stone-700/40 rounded-md px-1.5 py-0.5">&mdash;</span>
-                )}
-              </div>
-            </Fragment>
-          );
-        })}
+    <Card className="p-4 sm:p-5 border-l-4 border-l-emerald-200 dark:border-l-emerald-800">
+      <div className="overflow-x-auto -mx-1 px-1">
+        <div className="min-w-[340px]">
+          <div className="grid grid-cols-[46px_repeat(7,minmax(0,1fr))] gap-1.5">
+            <span aria-hidden="true" />
+            {WEEK_ABBR.map((d) => (
+              <span key={d} className="pb-1 text-center text-[10px] font-semibold uppercase tracking-wider text-stone-400 dark:text-stone-500">{d}</span>
+            ))}
+            {rows.map((time) => (
+              <Fragment key={time}>
+                <span className="flex items-center justify-end pr-1 text-[10px] font-medium tabular-nums text-stone-400 dark:text-stone-500">{time}</span>
+                {WEEK_DAYS.map((day, i) => {
+                  const available = isAvailable(day, time);
+                  return (
+                    <div
+                      key={day + time}
+                      title={`${WEEK_ABBR[i]} ${time} — ${available ? "Available" : "Unavailable"}`}
+                      className={`h-7 rounded-md transition-colors ${available ? "bg-emerald-500 shadow-sm shadow-emerald-500/30" : "bg-stone-100 dark:bg-stone-800"}`}
+                    />
+                  );
+                })}
+              </Fragment>
+            ))}
+          </div>
+        </div>
       </div>
-      <p className="text-[11px] text-stone-400 dark:text-stone-500 mt-3 text-center">Weekly schedule &mdash; shown in your local timezone</p>
+      <div className="mt-3 flex items-center justify-center gap-4 text-[11px] text-stone-400 dark:text-stone-500">
+        <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded bg-emerald-500" /> Available</span>
+        <span className="inline-flex items-center gap-1.5"><span className="h-3 w-3 rounded border border-stone-200 bg-stone-100 dark:border-stone-700 dark:bg-stone-800" /> Unavailable</span>
+      </div>
+      <p className="mt-1 text-center text-[11px] text-stone-400 dark:text-stone-500">Weekly schedule &mdash; shown in your local timezone</p>
+    </Card>
+  );
+}
+
+function AvailabilityEmptyGrid({ action }) {
+  return (
+    <div className="relative">
+      <div className="select-none opacity-70" aria-hidden="true">
+        <div className="overflow-x-auto -mx-1 px-1">
+          <div className="min-w-[340px]">
+            <div className="grid grid-cols-[46px_repeat(7,minmax(0,1fr))] gap-1.5">
+              <span />
+              {WEEK_ABBR.map((d) => (
+                <span key={d} className="pb-1 text-center text-[10px] font-semibold uppercase tracking-wider text-stone-300 dark:text-stone-600">{d}</span>
+              ))}
+              {AVAILABILITY_PREVIEW_TIMES.map((time) => (
+                <Fragment key={time}>
+                  <span className="flex items-center justify-end pr-1 text-[10px] font-medium tabular-nums text-stone-300 dark:text-stone-600">{time}</span>
+                  {WEEK_ABBR.map((d) => (
+                    <div key={d + time} className="h-7 rounded-md bg-stone-100 dark:bg-stone-800" />
+                  ))}
+                </Fragment>
+              ))}
+            </div>
+          </div>
+        </div>
+      </div>
+      <div className="absolute inset-0 flex items-center justify-center p-3">
+        <div className="rounded-2xl border border-white/60 bg-white/80 px-4 py-3 text-center shadow-sm backdrop-blur-sm dark:border-stone-700/60 dark:bg-stone-900/80">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-emerald-100 text-emerald-500 dark:bg-emerald-900/40 dark:text-emerald-400">
+            <CalendarDays size={22} />
+          </div>
+          <p className="mt-2 font-display text-sm font-bold text-stone-800 dark:text-stone-100">No availability set yet</p>
+          <p className="mt-0.5 text-xs text-stone-500 dark:text-stone-400">Your weekly schedule will show here.</p>
+          {action && <div className="mt-3 flex justify-center">{action}</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GhostChip({ label }) {
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full border border-dashed border-stone-300 px-3 py-1.5 text-xs font-medium text-stone-300 dark:border-stone-600 dark:text-stone-600">
+      <Plus size={12} />
+      {label}
+    </span>
+  );
+}
+
+function EmptyStateCard({ icon, tint = "bg-brand-100 dark:bg-brand-900/30", title, hint, action, children }) {
+  return (
+    <Card className="border border-dashed border-stone-200 bg-gradient-to-b from-stone-50/70 to-white p-6 text-center hover:!translate-y-0 dark:border-stone-700/60 dark:from-stone-800/30 dark:to-stone-900 sm:p-7">
+      <div className={`mx-auto flex h-14 w-14 items-center justify-center rounded-full shadow-sm ${tint}`}>{icon}</div>
+      {title && <h3 className="mt-4 font-display text-base font-bold text-stone-800 dark:text-stone-100">{title}</h3>}
+      {hint && <p className="mx-auto mt-1 max-w-xs text-sm leading-relaxed text-stone-500 dark:text-stone-400">{hint}</p>}
+      {children}
+      {action && <div className="mt-5 flex flex-wrap justify-center gap-2">{action}</div>}
     </Card>
   );
 }
@@ -233,6 +297,11 @@ export default function Profile() {
 
   const [learningProgress, setLearningProgress] = useState([]);
   const [startedSkills, setStartedSkills] = useState([]);
+
+  const [addingInterests, setAddingInterests] = useState(false);
+  const [interestDraft, setInterestDraft] = useState("");
+  const [interestSaving, setInterestSaving] = useState(false);
+  const [interestError, setInterestError] = useState("");
 
   useEffect(() => {
     setLoading(true);
@@ -428,6 +497,25 @@ export default function Profile() {
     } catch (err) { setEditError(err.message); } finally { setEditSaving(false); }
   }
 
+  async function handleAddInterests(e) {
+    e.preventDefault();
+    const existing = profile.interests || [];
+    const additions = interestDraft.split(",").map((s) => s.trim()).filter(Boolean);
+    if (additions.length === 0) { setInterestError("Type at least one interest."); return; }
+    const merged = [...existing];
+    additions.forEach((a) => {
+      if (!merged.some((x) => x.toLowerCase() === a.toLowerCase())) merged.push(a);
+    });
+    setInterestSaving(true); setInterestError("");
+    try {
+      const data = await api.updateProfile({ interests: merged });
+      setProfile((p) => ({ ...p, interests: data.interests || merged }));
+      await refreshUser();
+      setInterestDraft("");
+      setAddingInterests(false);
+    } catch (err) { setInterestError(err.message); } finally { setInterestSaving(false); }
+  }
+
   async function handleSendRequest() {
     if (!requestSkill) return;
     if (id === me?.id) { setRequestMsg("You cannot send a request to yourself"); return; }
@@ -521,7 +609,13 @@ export default function Profile() {
           ))}
         </div>
       ) : (
-        <EmptyState icon={<GraduationCap size={32} />} title="No education listed" description="Degrees and certifications help build trust with learners." className="!py-8" />
+        <EmptyStateCard
+          icon={<GraduationCap size={26} className="text-brand-500 dark:text-brand-400" />}
+          tint="bg-brand-100 dark:bg-brand-900/30"
+          title={isOwnProfile ? "No education added yet" : "No education listed"}
+          hint={isOwnProfile ? "Add your degrees and certifications to build trust with learners." : "This member hasn't added any education details."}
+          action={isOwnProfile ? <Button variant="primary" size="sm" onClick={startEditing}><Plus size={14} /> Add education</Button> : undefined}
+        />
       )}
     </section>
   );
@@ -530,13 +624,49 @@ export default function Profile() {
     <section>
       <SectionHeader icon={<Sparkles size={18} className="text-rose-500 dark:text-rose-400" />} chipClass="bg-rose-100 dark:bg-rose-900/30" title="Interests" count={profile.interests?.length || 0} />
       {editing ? (
-        <Input value={editForm.interests} onChange={(e) => setEditForm((f) => ({ ...f, interests: e.target.value }))} placeholder="Comma-separated interests" />
+        <Card className="p-5 sm:p-6 border-l-4 border-l-rose-200 dark:border-l-rose-800">
+          <Input value={editForm.interests} onChange={(e) => setEditForm((f) => ({ ...f, interests: e.target.value }))} placeholder="e.g. AI, Design, Music" label="Interests" hint="Separate each interest with a comma" />
+        </Card>
       ) : profile.interests?.length > 0 ? (
-        <div className="flex flex-wrap gap-3">
-          {profile.interests.map((i) => <SkillBadge key={i} name={i} className="!px-4 !py-2 !text-sm" />)}
-        </div>
+        <Card className="p-5 sm:p-6 border-l-4 border-l-rose-200 dark:border-l-rose-800">
+          <div className="flex flex-wrap gap-3">
+            {profile.interests.map((i) => <SkillBadge key={i} name={i} className="!px-4 !py-2 !text-sm" />)}
+          </div>
+        </Card>
+      ) : isOwnProfile ? (
+        <EmptyStateCard
+          icon={<Heart size={26} className="text-rose-500 dark:text-rose-400" />}
+          tint="bg-rose-100 dark:bg-rose-900/30"
+          title="No interests added yet"
+          hint="Add a few interests so people know what you enjoy learning."
+          action={
+            addingInterests ? (
+              <form onSubmit={handleAddInterests} className="w-full max-w-sm space-y-2">
+                <Input autoFocus value={interestDraft} onChange={(e) => { setInterestDraft(e.target.value); setInterestError(""); }} placeholder="e.g. AI, Design, Music" />
+                <div className="flex justify-center gap-2">
+                  <Button type="submit" variant="primary" size="sm" loading={interestSaving}>Add</Button>
+                  <Button type="button" variant="ghost" size="sm" onClick={() => { setAddingInterests(false); setInterestDraft(""); setInterestError(""); }}>Cancel</Button>
+                </div>
+              </form>
+            ) : (
+              <Button variant="primary" size="sm" onClick={() => setAddingInterests(true)}><Plus size={14} /> Add interests</Button>
+            )
+          }
+        >
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <GhostChip label="Web Dev" />
+            <GhostChip label="AI" />
+            <GhostChip label="Design" />
+          </div>
+          {interestError && <p className="mt-2 text-xs text-rose-600 dark:text-rose-400">{interestError}</p>}
+        </EmptyStateCard>
       ) : (
-        <EmptyState icon={<Sparkles size={32} />} title="No interests added" description="Interests give others a glimpse of who you are." className="!py-8" />
+        <EmptyStateCard
+          icon={<Heart size={26} className="text-stone-400 dark:text-stone-500" />}
+          tint="bg-stone-100 dark:bg-stone-800"
+          title="Not shared yet"
+          hint="This member hasn't added any interests."
+        />
       )}
     </section>
   );
@@ -545,11 +675,12 @@ export default function Profile() {
     <section>
       <SectionHeader icon={<BookOpen size={18} className="text-brand-500 dark:text-brand-400" />} chipClass="bg-brand-100 dark:bg-brand-900/30" title="Skills Taught" count={profile.skills_teaching.length} />
       {profile.skills_teaching.length === 0 ? (
-        <EmptyState
-          icon={<BookOpen size={32} />}
-          title="No teaching skills listed"
-          description={isOwnProfile ? "Add skills you can teach from the Skills page to start receiving requests." : "This member hasn't listed any teaching skills yet."}
-          className="!py-10"
+        <EmptyStateCard
+          icon={<BookOpen size={26} className="text-brand-500 dark:text-brand-400" />}
+          tint="bg-brand-100 dark:bg-brand-900/30"
+          title={isOwnProfile ? "No teaching skills yet" : "No teaching skills listed"}
+          hint={isOwnProfile ? "Add skills you can teach to start receiving requests." : "This member hasn't listed any teaching skills yet."}
+          action={isOwnProfile ? <Button variant="primary" size="sm" as={Link} to="/skills"><Plus size={14} /> Add a skill</Button> : undefined}
         />
       ) : (
         <div className="flex flex-col gap-6">
@@ -626,8 +757,23 @@ export default function Profile() {
       <SectionHeader icon={<CalendarDays size={18} className="text-emerald-500 dark:text-emerald-400" />} chipClass="bg-emerald-100 dark:bg-emerald-900/30" title="Availability" count={profile.availability?.length || 0} />
       {profile.availability?.length > 0 ? (
         <AvailabilityGrid availability={profile.availability} />
+      ) : isOwnProfile ? (
+        <Card className="p-4 sm:p-5 border-l-4 border-l-emerald-200 dark:border-l-emerald-800 hover:!translate-y-0">
+          <AvailabilityEmptyGrid
+            action={
+              <Button variant="primary" size="sm" as={Link} to="/hub" state={{ tab: "teaching" }}>
+                <CalendarPlus size={14} /> Set availability
+              </Button>
+            }
+          />
+        </Card>
       ) : (
-        <EmptyState icon={<CalendarDays size={32} />} title="No availability set" description="Weekly availability helps learners know when they can book a session." className="!py-8" />
+        <EmptyStateCard
+          icon={<CalendarDays size={26} className="text-stone-400 dark:text-stone-500" />}
+          tint="bg-stone-100 dark:bg-stone-800"
+          title="Availability not shared yet"
+          hint="This member hasn't shared their weekly schedule."
+        />
       )}
     </section>
   );
@@ -666,7 +812,12 @@ export default function Profile() {
           ))}
         </div>
       ) : (
-        <EmptyState icon={<MessageSquare size={32} />} title="No reviews yet" description="Reviews will appear here once this member completes a session." className="!py-10" />
+        <EmptyStateCard
+          icon={<MessageSquare size={26} className="text-amber-500 dark:text-amber-400" />}
+          tint="bg-amber-100 dark:bg-amber-900/30"
+          title="No reviews yet"
+          hint={isOwnProfile ? "Complete a session to receive your first one." : "Reviews appear here after a completed session."}
+        />
       )}
     </section>
   );
