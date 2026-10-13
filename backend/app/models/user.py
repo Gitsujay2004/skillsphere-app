@@ -38,11 +38,12 @@ class EducationEntry(BaseModel):
 
 class TeachingSkill(BaseModel):
     """One entry per skill the user teaches.
-    Demo video is mandatory (enforced at the route/validation layer,
-    not the schema, so drafts can be saved before the upload finishes).
+    Demo video is OPTIONAL — it is an enhancement for AI matching, never a
+    requirement. When it is missing (or its Gemini analysis fails) matching
+    falls back to a neutral 5.0/10 video score.
     """
     skill_name: str
-    demo_video_url: Optional[str] = None  # required before skill can go "live"
+    demo_video_url: Optional[str] = None  # optional — recommended for better AI matching
     certificates: list[CertificateEntry] = []
     experience_certificates: list[CertificateEntry] = []
     rating_avg: Optional[float] = Field(default=None, ge=0, le=5)
@@ -73,13 +74,16 @@ class User(Document):
     # and lets the UI show how the user originally signed up.
     auth_providers: list[str] = ["email"]
 
+    # Account-verification flag. Verification now happens via a phone/SMS OTP,
+    # but the field keeps its original name because routing guards and OAuth
+    # account creation already key off `email_verified`.
     email_verified: bool = False
 
-    # Email OTP verification — a 6-digit code with an expiry timestamp, plus
-    # the time it was last sent (used to enforce the resend cooldown).
-    email_otp: Optional[str] = None
-    otp_expires_at: Optional[datetime] = None
-    otp_last_sent_at: Optional[datetime] = None
+    # Phone (SMS) OTP verification — a 6-digit code with an expiry timestamp,
+    # plus the time it was last sent (used to enforce the resend cooldown).
+    phone_otp: Optional[str] = None
+    phone_otp_expires_at: Optional[datetime] = None
+    phone_otp_last_sent_at: Optional[datetime] = None
 
     # Password reset — a 6-digit OTP with an expiry timestamp, plus the time
     # it was last sent (used to enforce the resend cooldown).

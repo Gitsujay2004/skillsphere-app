@@ -10,7 +10,7 @@ import Button from "../ui/Button.jsx";
 import Input, { Select } from "../ui/Input.jsx";
 import { SkeletonList } from "../ui/Spinner.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
-import { Star, Sparkles, Search, Loader2 } from "lucide-react";
+import { Star, Sparkles, Search, Loader2, RefreshCw } from "lucide-react";
 
 const EXPERIENCE_OPTIONS = ["Beginner", "Intermediate", "Expert"];
 
@@ -43,7 +43,7 @@ export default function Discover() {
     if (!hasSkills) return;
     setRecsLoading(true);
     setRecsError("");
-    api.findMatches(3, force)
+    api.findMatches(5, force)
       .then((data) => {
         const matches = data.matches || [];
         setRecs(matches);
@@ -52,6 +52,10 @@ export default function Discover() {
       .catch((err) => setRecsError(err.message))
       .finally(() => setRecsLoading(false));
   }
+
+  useEffect(() => {
+    fetchRecs(false);
+  }, [user?.id]);
 
   const browseRequestId = useRef(0);
 
@@ -104,12 +108,32 @@ export default function Discover() {
 
       {/* AI Recommendations */}
       <section className="animate-slide-up">
-        <h2 className="section-title flex items-center gap-2.5 mb-4">
-          <span className="w-8 h-8 rounded-lg bg-brand-100 dark:bg-brand-900/30 flex items-center justify-center">
-            <Star size={18} />
-          </span>
-          AI Recommended
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+          <h2 className="section-title flex items-center gap-2.5">
+            <span className="w-8 h-8 rounded-lg bg-brand-100 dark:bg-brand-900/30 flex items-center justify-center">
+              <Star size={18} />
+            </span>
+            AI Recommended
+          </h2>
+
+          {recs.length > 0 && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => fetchRecs(true)}
+              disabled={recsLoading}
+              aria-label="Refresh AI matches"
+              title="Refresh AI recommendations"
+            >
+              {recsLoading ? (
+                <RefreshCw size={14} className="animate-spin" />
+              ) : (
+                <Sparkles size={14} />
+              )}
+              {recsLoading ? "Finding Matches..." : "Refresh Matches"}
+            </Button>
+          )}
+        </div>
 
         {recsLoading && (
           <Card className="p-6 text-center">
@@ -151,13 +175,7 @@ export default function Discover() {
 
         {!recsLoading && recs.length > 0 && (
           <>
-            <div className="flex items-center justify-end mb-3">
-              <Button variant="ghost" size="sm" onClick={() => fetchRecs(true)} disabled={recsLoading}>
-                {recsLoading ? <Loader2 size={14} className="animate-spin mr-1.5" /> : null}
-                {recsLoading ? "Refreshing..." : "Refresh Matches"}
-              </Button>
-            </div>
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {recs.map((m) => (
                 <Link key={m.user_id} to={`/profile/${m.user_id}`} className="block">
                   <Card interactive className="p-4 h-full shadow-premium hover:shadow-premium-hover transition-all duration-300">

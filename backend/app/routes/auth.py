@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import random
 import secrets
 from datetime import datetime, timedelta
@@ -17,7 +18,10 @@ from app.core.security import (
     create_access_token,
     get_current_user,
 )
-from app.core.email import send_otp_email, send_password_reset_otp_email
+from app.core.email import send_password_reset_otp_email
+from app.core.sms import send_otp_sms, mask_phone
+
+logger = logging.getLogger("skillsphere.auth")
 
 router = APIRouter()
 
@@ -105,17 +109,24 @@ def _hash_verification_token(token: str) -> str:
 
 
 async def _issue_otp(user: User) -> bool:
-    """Generate a fresh OTP for the user, store it with an expiry, and email it.
+    """Generate a fresh account-verification OTP, store it with an expiry,
+    and send it by SMS to the user's phone.
 
-    Returns True if the email was actually delivered; when SMTP credentials are
-    missing, send_otp_email logs the code to the console instead (dev fallback).
+    Returns True if the SMS was actually delivered; when Twilio credentials
+    are missing, send_otp_sms logs the code to the console instead (dev fallback).
     """
-    user.email_otp = _generate_otp()
-    user.otp_expires_at = datetime.utcnow() + timedelta(minutes=OTP_EXPIRY_MINUTES)
-    user.otp_last_sent_at = datetime.utcnow()
+    if not user.phone_number:
+        logger.warning(
+            "[SMS] Cannot issue OTP for %s — no phone number on file",
+            mask_phone(user.email),
+        )
+        return False
+    user.phone_otp = _generate_otp()
+    user.phone_otp_expires_at = datetime.utcnow() + timedelta(minutes=OTP_EXPIRY_MINUTES)
+    user.phone_otp_last_sent_at = datetime.utcnow()
     await user.save()
-    return await send_otp_email(
-        user.first_name, user.email, user.email_otp, OTP_EXPIRY_MINUTES
+    return await send_otp_sms(
+        user.phone_number, user.phone_otp, OTP_EXPIRY_MINUTES
     )
 
 
@@ -228,8 +239,9 @@ async def register(body: RegisterRequest):
     )
     await user.insert()
 
-    # Generate + email the 6-digit OTP. Falls back to console logging when
-    # SMTP is not configured, so local testing doesn't need real credentials.
+    # Generate the 6-digit OTP and send it by SMS to the user's phone.
+    # Falls back to console logging when Twilio is not configured, so local
+    # testing doesn't need real SMS credits.
     await _issue_otp(user)
 
     token = create_access_token(str(user.id))
@@ -242,6 +254,7 @@ async def register(body: RegisterRequest):
             "first_name": user.first_name,
             "last_name": user.last_name,
             "email": user.email,
+            "phone_number": user.phone_number,
             "email_verified": user.email_verified,
             "profile_complete": user.profile_complete,
         },
@@ -335,6 +348,7 @@ async def login(body: LoginRequest):
             "first_name": user.first_name,
             "last_name": user.last_name,
             "email": user.email,
+            "phone_number": user.phone_number,
             "email_verified": user.email_verified,
             "profile_complete": user.profile_complete,
         },
@@ -348,33 +362,33 @@ async def verify_otp(body: VerifyOtpRequest):
         raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
     if user.email_verified:
-        return {"message": "Email is already verified", "email_verified": True}
+        return {"message": "Phone is already verified", "email_verified": True}
 
-    if not user.email_otp or not user.otp_expires_at:
+    if not user.phone_otp or not user.phone_otp_expires_at:
         raise HTTPException(
             status_code=400,
             detail="No active verification code. Please request a new one.",
         )
 
-    if datetime.utcnow() > user.otp_expires_at:
+    if datetime.utcnow() > user.phone_otp_expires_at:
         raise HTTPException(
             status_code=400,
             detail="Your verification code has expired. Please request a new one.",
         )
 
-    if body.otp.strip() != user.email_otp:
+    if body.otp.strip() != user.phone_otp:
         raise HTTPException(
             status_code=400,
-            detail="Incorrect code. Check the 6-digit code in your email and try again.",
+            detail="Incorrect code. Check the 6-digit code sent to your phone and try again.",
         )
 
     user.email_verified = True
-    user.email_otp = None
-    user.otp_expires_at = None
+    user.phone_otp = None
+    user.phone_otp_expires_at = None
     user.updated_at = datetime.utcnow()
     await user.save()
 
-    return {"message": "Email verified successfully", "email_verified": True}
+    return {"message": "Phone verified successfully", "email_verified": True}
 
 
 @router.post("/resend-otp")
@@ -384,10 +398,16 @@ async def resend_otp(body: ResendOtpRequest):
         raise HTTPException(status_code=404, detail="No account found with this email")
 
     if user.email_verified:
-        return {"message": "Email is already verified", "already_verified": True}
+        return {"message": "Phone is already verified", "already_verified": True}
 
-    if user.otp_last_sent_at:
-        elapsed = (datetime.utcnow() - user.otp_last_sent_at).total_seconds()
+    if not user.phone_number:
+        raise HTTPException(
+            status_code=400,
+            detail="No phone number on file. Contact support to update your account.",
+        )
+
+    if user.phone_otp_last_sent_at:
+        elapsed = (datetime.utcnow() - user.phone_otp_last_sent_at).total_seconds()
         remaining = int(OTP_RESEND_COOLDOWN_SECONDS - elapsed)
         if remaining > 0:
             raise HTTPException(
@@ -397,7 +417,9 @@ async def resend_otp(body: ResendOtpRequest):
 
     await _issue_otp(user)
 
-    return {"message": f"A new verification code has been sent to {user.email}"}
+    return {
+        "message": f"A new verification code has been sent to {mask_phone(user.phone_number)}"
+    }
 
 
 @router.post("/forgot-password")

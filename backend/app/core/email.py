@@ -1,9 +1,10 @@
 import logging
+import os
 from email.message import EmailMessage
 
 import aiosmtplib
 
-from app.core.config import settings
+from app.core.config import BACKEND_DIR, settings
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -18,22 +19,114 @@ def mask_email(email: str) -> str:
 
 
 def smtp_configured() -> bool:
+    """True only when real SMTP credentials are present (and not placeholders)."""
     return bool(
         settings.smtp_host
         and settings.smtp_username
         and settings.smtp_password
         and settings.smtp_from_email
-        and "replace_with" not in settings.smtp_password.lower()
+        and "replace" not in settings.smtp_password.lower()
+    )
+
+
+def smtp_password_normalized() -> str:
+    """SMTP_PASSWORD with all whitespace removed (App Passwords are shown as
+    'abcd efgh ijkl mnop'). Never returns secrets beyond this module's use."""
+    return "".join((settings.smtp_password or "").split())
+
+
+def _masked_preview(value: str) -> str:
+    """A short masked preview, e.g. 'vj***mj'. Never reveals the full secret."""
+    if not value:
+        return "(empty)"
+    if len(value) <= 4:
+        return "(too short to preview)"
+    return f"{value[:2]}***{value[-2:]}"
+
+
+def _password_info(value: str) -> str:
+    has_spaces = " " in value or "\t" in value or "\n" in value
+    has_quotes = '"' in value or "'" in value
+    return (
+        f"len={len(value)} spaces={has_spaces} quotes={has_quotes} "
+        f"masked={_masked_preview(value)}"
+    )
+
+
+def log_smtp_settings() -> None:
+    """Log the exact SMTP values in use, fully masked. Shows what backend/.env
+    actually contains vs what pydantic-settings loaded, so a wrong value, a
+    missing .env, or a shell-environment override is immediately visible."""
+    raw = {}
+    try:
+        from dotenv import dotenv_values
+
+        raw = dotenv_values(BACKEND_DIR / ".env")
+    except Exception:
+        logger.warning(
+            "[EMAIL] Could not read %s for diagnostics.", BACKEND_DIR / ".env"
+        )
+
+    raw_pw = raw.get("SMTP_PASSWORD") or ""
+    loaded_pw = settings.smtp_password or ""
+    user = settings.smtp_username or "(unset)"
+    env_override = os.environ.get("SMTP_PASSWORD")
+
+    logger.info(
+        "[EMAIL] SMTP settings loaded — "
+        "SMTP_HOST=%s SMTP_PORT=%d SMTP_USERNAME=%s (full_email=%s) | "
+        "SMTP_PASSWORD raw .env: %s | SMTP_PASSWORD loaded by settings: %s | "
+        "shell env SMTP_PASSWORD override present: %s | "
+        "env_file=%s exists=%s",
+        settings.smtp_host or "(unset)",
+        settings.smtp_port,
+        mask_email(user) if user != "(unset)" else user,
+        "@" in user,
+        _password_info(raw_pw),
+        _password_info(loaded_pw),
+        env_override is not None,
+        BACKEND_DIR / ".env",
+        os.path.exists(BACKEND_DIR / ".env"),
+    )
+    if env_override is not None and env_override != raw_pw:
+        logger.warning(
+            "[EMAIL] An SMTP_PASSWORD shell/environment variable overrides "
+            "backend/.env (pydantic-settings gives env vars priority). value "
+            "used: %s. Unset it if it is stale or wrong.",
+            _password_info(env_override),
+        )
+
+
+def smtp_password_looks_like_gmail_app_password() -> bool:
+    """A Gmail App Password is exactly 16 ASCII letters (no digits, no symbols,
+    no spaces). Any other length or character set strongly suggests the regular
+    account password was used, which Gmail rejects over SMTP with 535."""
+    normalized = smtp_password_normalized()
+    return len(normalized) == 16 and normalized.isalpha()
+
+
+def _password_format_summary() -> str:
+    normalized = smtp_password_normalized()
+    return (
+        f"length={len(normalized)} character(s) after removing spaces, "
+        f"all-letters={normalized.isalpha()}"
     )
 
 
 async def send_email(to_email: str, subject: str, body_html: str) -> bool:
-    """Send an HTML email via SMTP. Returns True on success, False otherwise."""
+    """Send an HTML email via SMTP. Returns True on success, False otherwise.
+
+    Port/security pairing is derived from the configured port so 587 uses
+    STARTTLS and 465 uses implicit TLS — the two are NOT interchangeable.
+    There is NO console fallback: a missing config or a failed send means the
+    recipient gets no email, and the error is logged with the handshake stage.
+    """
     if not smtp_configured():
         logger.warning(
-            "[EMAIL] SMTP not configured — set SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD/"
-            "SMTP_FROM_EMAIL in backend/.env to enable real email delivery "
-            "(emails are being logged to console instead)."
+            "[EMAIL] SMTP is not configured — set SMTP_HOST/SMTP_USERNAME/"
+            "SMTP_PASSWORD/SMTP_FROM_EMAIL in backend/.env, otherwise the email "
+            "to %s is NOT sent and no OTP is delivered.",
+            mask_email(to_email),
         )
         return False
 
@@ -44,19 +137,48 @@ async def send_email(to_email: str, subject: str, body_html: str) -> bool:
     message.set_content("Please view this email in an HTML-capable email client.")
     message.add_alternative(body_html, subtype="html")
 
+    use_implicit_tls = settings.smtp_port == 465
+    smtp_kwargs = {
+        "hostname": settings.smtp_host,
+        "port": settings.smtp_port,
+        "username": settings.smtp_username,
+        "password": smtp_password_normalized(),
+        "start_tls": not use_implicit_tls,
+        "use_tls": use_implicit_tls,
+        "timeout": 30,
+    }
+
     try:
-        await aiosmtplib.send(
-            message,
-            hostname=settings.smtp_host,
-            port=settings.smtp_port,
-            username=settings.smtp_username,
-            password=settings.smtp_password,
-            start_tls=True,
-        )
-        logger.info("[EMAIL] Sent '%s' to %s", subject, to_email)
+        await aiosmtplib.send(message, **smtp_kwargs)
+        logger.info("[EMAIL] Sent '%s' to %s", subject, mask_email(to_email))
         return True
-    except Exception as exc:
-        logger.warning("[EMAIL] SMTP send to %s failed: %s", to_email, exc)
+    except aiosmtplib.SMTPAuthenticationError as auth_exc:
+        logger.error(
+            "[EMAIL] SMTP authentication FAILED for %s (host=%s port=%d tls=%s): %r. "
+            "Gmail's '535 Username and Password not accepted' means the credentials "
+            "were rejected. SMTP_PASSWORD in backend/.env MUST be a 16-character "
+            "Gmail App Password, not the regular Gmail password. Regenerate one at "
+            "https://myaccount.google.com/apppasswords (2-Step Verification must be "
+            "ON) and update SMTP_PASSWORD. Current password format: %s.",
+            mask_email(settings.smtp_username),
+            settings.smtp_host,
+            settings.smtp_port,
+            "implicit" if use_implicit_tls else "starttls",
+            auth_exc,
+            _password_format_summary(),
+        )
+        return False
+    except Exception:
+        logger.error(
+            "[EMAIL] SMTP send to %s FAILED (host=%s port=%d tls=%s). The email was "
+            "NOT delivered — see traceback for the handshake failure point "
+            "(connect, STARTTLS, auth, or send).",
+            mask_email(to_email),
+            settings.smtp_host,
+            settings.smtp_port,
+            "implicit" if use_implicit_tls else "starttls",
+            exc_info=True,
+        )
         return False
 
 
@@ -102,20 +224,14 @@ def otp_email_html(first_name: str, otp: str, expiry_minutes: int = 10) -> str:
 
 
 async def send_otp_email(first_name: str, email: str, otp: str, expiry_minutes: int = 10) -> bool:
-    """Deliver the OTP by email; always log it to the console as a dev fallback."""
-    sent = await send_email(
+    """Deliver the account-verification OTP by email. Real SMTP delivery only —
+    no console fallback: if the send fails or SMTP is not configured, the OTP
+    is never surfaced anywhere (so delivery failure stays loud and fixable)."""
+    return await send_email(
         to_email=email,
         subject="Your SkillSphere verification code",
         body_html=otp_email_html(first_name, otp, expiry_minutes),
     )
-    if not sent:
-        logger.warning(
-            "[EMAIL] DEV FALLBACK — OTP for %s: %s (valid for %d minutes)",
-            email,
-            otp,
-            expiry_minutes,
-        )
-    return sent
 
 
 def password_reset_otp_email_html(first_name: str, otp: str, expiry_minutes: int = 10) -> str:
@@ -162,21 +278,11 @@ def password_reset_otp_email_html(first_name: str, otp: str, expiry_minutes: int
 async def send_password_reset_otp_email(
     first_name: str, email: str, otp: str, expiry_minutes: int = 10
 ) -> bool:
-    """Deliver the password-reset OTP by email.
-
-    Sends for real via SMTP once credentials are configured in .env;
-    the console warning is only a fallback for when they are genuinely missing.
-    """
-    sent = await send_email(
+    """Deliver the password-reset OTP by email. Real SMTP delivery only — no
+    console fallback: if the send fails, the OTP is never surfaced anywhere so
+    the delivery failure stays loud and fixable."""
+    return await send_email(
         to_email=email,
         subject="Your SkillSphere password reset code",
         body_html=password_reset_otp_email_html(first_name, otp, expiry_minutes),
     )
-    if not sent:
-        logger.warning(
-            "[EMAIL] DEV FALLBACK — password reset OTP for %s: %s (valid for %d minutes)",
-            email,
-            otp,
-            expiry_minutes,
-        )
-    return sent

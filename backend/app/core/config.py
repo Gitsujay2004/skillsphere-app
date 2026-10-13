@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent.parent
@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     jwt_expire_minutes: int = 10080  # 7 days
 
     gemini_api_key: str = ""
+    gemini_model: str = ""
+
+    # Local Whisper transcription model (openai-whisper). One of:
+    # tiny, base, small, medium, large. `base` balances speed and accuracy.
+    whisper_model: str = "base"
 
     # OAuth (Google / Facebook) — fill in from the developer consoles.
     # Leave empty to keep the social-login buttons disabled (graceful error).
@@ -26,9 +31,18 @@ class Settings(BaseSettings):
     # Frontend origin — OAuth callbacks redirect the browser here with the JWT.
     frontend_url: str = "http://localhost:5173"
 
-    # SMTP email delivery — leave user/password empty to fall back to
-    # console logging of emails (dev mode). Accepts either SMTP_USER or
-    # SMTP_USERNAME, and SMTP_FROM or SMTP_FROM_EMAIL, in backend/.env.
+    # SMS delivery (Twilio) — phone OTP verification. Leave the SID/token
+    # empty to fall back to console logging of the OTP (dev mode).
+    # TWILIO_PHONE_NUMBER must be a Twilio-owned number in E.164 format
+    # (e.g. +14155552671). Alternatively set TWILIO_MESSAGING_SERVICE_SID.
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_phone_number: str = ""
+    twilio_messaging_service_sid: str = ""
+
+    # SMTP email delivery. Accepts either SMTP_USER or SMTP_USERNAME, and
+    # SMTP_FROM or SMTP_FROM_EMAIL, in backend/.env. There is NO console
+    # fallback: if these are missing, emails are simply not sent.
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = Field(
@@ -39,6 +53,22 @@ class Settings(BaseSettings):
         default="", validation_alias=AliasChoices("SMTP_FROM", "SMTP_FROM_EMAIL")
     )
     smtp_from_name: str = "SkillSphere"
+
+    @field_validator("smtp_password")
+    @classmethod
+    def _normalize_smtp_password(cls, value: str) -> str:
+        """Gmail App Passwords are displayed with spaces ('abcd efgh ijkl mnop')
+        but the token itself has none. Strip ALL whitespace so the exact
+        16-character token is what gets sent to Gmail."""
+        if value:
+            value = (
+                value.strip()
+                .replace(" ", "")
+                .replace("\t", "")
+                .replace("\r", "")
+                .replace("\n", "")
+            )
+        return value
 
     port: int = 8000
 

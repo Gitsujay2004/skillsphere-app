@@ -94,11 +94,19 @@ export default function AuthShell({ children }) {
       </aside>
 
       {/* Form panel */}
-      <main className="flex-1 flex flex-col min-h-screen bg-gradient-to-br from-brand-50 via-white to-brand-100/60 dark:from-stone-950 dark:via-stone-900 dark:to-stone-950">
-        <div className="lg:hidden flex items-center justify-center pt-8 px-4">
+      <main className="relative flex-1 flex flex-col min-h-screen bg-gradient-to-br from-brand-50 via-white to-brand-100/60 dark:from-stone-950 dark:via-stone-900 dark:to-stone-950">
+        <div
+          className="pointer-events-none absolute inset-0 opacity-[0.05] dark:opacity-[0.07]"
+          style={{
+            backgroundImage: "radial-gradient(circle at 1px 1px, rgb(79, 57, 246) 1px, transparent 0)",
+            backgroundSize: "26px 26px",
+          }}
+          aria-hidden
+        />
+        <div className="lg:hidden relative flex items-center justify-center pt-8 px-4">
           <BrandLogo />
         </div>
-        <div className="flex-1 flex items-center justify-center px-4 sm:px-8 py-10">
+        <div className="relative flex-1 flex items-center justify-center px-4 sm:px-8 py-10">
           {children}
         </div>
       </main>

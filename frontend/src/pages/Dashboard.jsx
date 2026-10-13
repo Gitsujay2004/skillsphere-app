@@ -308,7 +308,7 @@ export default function Dashboard() {
   const fetchMatches = (force = false) => {
     if (!hasSkills) return;
     setMatchesLoading(true);
-    api.findMatches(3, force)
+    api.findMatches(5, force)
       .then((data) => {
         const m = data.matches || [];
         setMatches(m);

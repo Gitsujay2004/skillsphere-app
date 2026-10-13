@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, Query, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -14,6 +14,7 @@ from app.models.live_session import LiveSession
 from app.models.review import Review
 from app.core.security import get_current_user
 from app.core.database import get_gridfs_bucket
+from app.services import video_processing
 
 router = APIRouter()
 
@@ -608,6 +609,111 @@ async def download_notes_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# ── Video → PDF (recorded session pipeline) ──────────────────────
+
+def _safe_download_filename(skill: str, suffix: str = "video_notes.pdf") -> str:
+    safe_skill = "".join(c if c.isalnum() or c in " -_" else "" for c in (skill or "")).strip()
+    return f"{safe_skill}_{suffix}" if safe_skill else suffix
+
+
+async def _cleanup_paths(*paths: str) -> None:
+    """Background cleanup: remove temp files after the response has been sent."""
+    for path in paths:
+        if path:
+            await video_processing.cleanup_temp_file(path)
+
+
+@router.post("/{live_session_id}/video-notes/pdf")
+async def download_video_notes_pdf(
+    live_session_id: str,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+):
+    """
+    Run the recorded-session pipeline (GridFS → FFmpeg → Whisper → Gemini →
+    PDF) and return the generated session-notes PDF as a download.
+
+    Temporary WebM/WAV files are removed as soon as processing finishes (success
+    or failure). The PDF is deleted only after the file response has been sent.
+    """
+    ls = await _require_participant(live_session_id, user)
+
+    if not ls.recording_file_id:
+        raise HTTPException(status_code=404, detail="No recording available for this session")
+
+    video_path = None
+    audio_path = None
+    pdf_path = None
+
+    try:
+        try:
+            video_path = await video_processing.download_recording_to_temp(live_session_id)
+        except video_processing.SessionNotFoundError:
+            raise HTTPException(status_code=404, detail="Live session not found")
+        except video_processing.RecordingNotFoundError:
+            raise HTTPException(status_code=404, detail="No recording available for this session")
+        except video_processing.InvalidRecordingIdError:
+            raise HTTPException(status_code=422, detail="Recording reference is invalid")
+        except video_processing.GridFSFileNotFoundError:
+            raise HTTPException(status_code=404, detail="Recording file not found")
+        except video_processing.VideoProcessingError:
+            raise HTTPException(status_code=500, detail="Failed to retrieve the recording")
+
+        try:
+            audio_path = await video_processing.extract_audio_from_video(video_path)
+        except video_processing.FFmpegNotFoundError:
+            raise HTTPException(status_code=503, detail="Audio processing service is unavailable")
+        except video_processing.AudioExtractionError:
+            raise HTTPException(status_code=422, detail="Failed to extract audio from the recording")
+
+        try:
+            transcript = await video_processing.transcribe_audio(audio_path)
+        except video_processing.WhisperNotAvailableError:
+            raise HTTPException(status_code=503, detail="Transcription service is unavailable")
+        except (video_processing.AudioFileNotFoundError, video_processing.EmptyAudioError):
+            raise HTTPException(status_code=422, detail="Extracted audio is invalid")
+        except video_processing.TranscriptionError:
+            raise HTTPException(status_code=500, detail="Transcription failed")
+
+        if not transcript or not transcript.strip():
+            raise HTTPException(status_code=422, detail="No speech was detected in the recording")
+
+        try:
+            notes = await video_processing.generate_video_notes(transcript)
+        except video_processing.InvalidTranscriptError:
+            raise HTTPException(status_code=422, detail="No speech was detected in the recording")
+        except video_processing.VideoNotesError:
+            raise HTTPException(status_code=503, detail="AI note generation is unavailable")
+
+        try:
+            pdf_path = await video_processing.create_video_notes_pdf(notes)
+        except video_processing.VideoNotesPDFError:
+            raise HTTPException(status_code=500, detail="Failed to generate the notes PDF")
+
+        if not pdf_path or not os.path.exists(pdf_path) or os.path.getsize(pdf_path) == 0:
+            raise HTTPException(status_code=500, detail="Failed to generate the notes PDF")
+
+        background_tasks.add_task(_cleanup_paths, pdf_path)
+        return FileResponse(
+            pdf_path,
+            media_type="application/pdf",
+            filename=_safe_download_filename(ls.skill),
+            background=background_tasks,
+        )
+    except HTTPException:
+        if pdf_path:
+            await video_processing.cleanup_temp_file(pdf_path)
+        raise
+    except Exception:
+        if pdf_path:
+            await video_processing.cleanup_temp_file(pdf_path)
+        logger.exception("Video notes generation failed for session %s", live_session_id)
+        raise HTTPException(status_code=500, detail="Video notes generation failed")
+    finally:
+        await video_processing.cleanup_temp_file(audio_path)
+        await video_processing.cleanup_temp_file(video_path)
 
 
 # ── Classroom WebSocket ──────────────────────────────────────────

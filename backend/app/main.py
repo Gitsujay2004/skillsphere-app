@@ -13,7 +13,13 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app.core.database import init_db
 from app.core.config import settings
-from app.core.email import mask_email, smtp_configured
+from app.core.email import (
+    log_smtp_settings,
+    mask_email,
+    smtp_configured,
+    smtp_password_looks_like_gmail_app_password,
+)
+from app.core.sms import sms_configured
 from app.core.gemini import log_available_models
 from app.routes import auth, skills, match, users, chat, sessions, resume, quiz, live_sessions, notifications, activity, oauth_router, search
 
@@ -36,17 +42,42 @@ async def lifespan(app: FastAPI):
         logger.info("[STARTUP] GEMINI_API_KEY loaded — AI features enabled")
         log_available_models()
 
+    log_smtp_settings()
+
     if smtp_configured():
         logger.info(
             "[EMAIL] SMTP configured: %s, user: %s",
             settings.smtp_host,
             mask_email(settings.smtp_username),
         )
+        if (
+            settings.smtp_host.lower() == "smtp.gmail.com"
+            and not smtp_password_looks_like_gmail_app_password()
+        ):
+            logger.warning(
+                "[EMAIL] SMTP_PASSWORD does NOT look like a 16-character Gmail "
+                "App Password (no spaces, letters only). Gmail rejects anything "
+                "else with 535 'Username and Password not accepted' — a regular "
+                "Google password will NOT work. Regenerate a fresh App Password "
+                "at https://myaccount.google.com/apppasswords (2-Step "
+                "Verification must be ON) and update SMTP_PASSWORD in "
+                "backend/.env."
+            )
     else:
         logger.warning(
-            "[EMAIL] SMTP not configured — OTP emails will be logged to console only. "
-            "Set real SMTP_* values in backend/.env (SMTP_PASSWORD must be the actual "
-            "app password, not the 'replace_with...' placeholder)."
+            "[EMAIL] SMTP not configured — OTP emails will NOT be sent. Set real "
+            "SMTP_* values in backend/.env (SMTP_PASSWORD must be the actual "
+            "16-character Gmail App Password, not the 'replace_with...' "
+            "placeholder)."
+        )
+
+    if sms_configured():
+        logger.info("[SMS] Twilio configured — phone verification OTPs will be sent via SMS")
+    else:
+        logger.warning(
+            "[SMS] Twilio not configured - phone verification OTPs will be logged to "
+            "console only. Set TWILIO_ACCOUNT_SID/TWILIO_AUTH_TOKEN/TWILIO_PHONE_NUMBER "
+            "in backend/.env to enable real SMS delivery."
         )
 
     yield

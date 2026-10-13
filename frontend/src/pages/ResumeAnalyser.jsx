@@ -86,10 +86,10 @@ export default function ResumeAnalyser() {
   const fileInputRef = useRef(null);
 
   useEffect(() => {
-    if (user?.resume_analysis) {
-      setAnalysis(user.resume_analysis);
-      setAnalyzedAt(user.resume_analysis_updated_at);
-    }
+    // Always mirror the authenticated user's CURRENT resume analysis so old
+    // skills never linger after a resume replacement or removal.
+    setAnalysis(user?.resume_analysis ?? null);
+    setAnalyzedAt(user?.resume_analysis_updated_at ?? null);
     api.getQuizResults().then((d) => setQuizResults(d.results || [])).catch(() => {}).finally(() => setQuizLoading(false));
   }, [user]);
 
@@ -181,7 +181,7 @@ export default function ResumeAnalyser() {
           </div>
 
           {resumeError && <p className="text-xs text-rose-600 dark:text-rose-400 mt-2">{resumeError}</p>}
-          <p className="text-xs text-stone-400 dark:text-stone-500 mt-3">Upload your resume to unlock AI-powered skill analysis, gap detection, and quizzes.</p>
+          <p className="text-xs text-stone-400 dark:text-stone-500 mt-3">Upload your resume to test your knowledge. Analysis, gap detection, and quiz buttons unlock after upload — quizzes are only available for skills detected in your resume.</p>
         </Card>
       </div>
     );
@@ -189,7 +189,15 @@ export default function ResumeAnalyser() {
 
   const resumeName = user.resume_url.split("/").filter(Boolean).pop() || "Resume";
   const displayName = uploadedFile?.name || resumeName;
-  const skillsDetected = analysis?.resume_skills?.length ?? 0;
+  // Skills available for quizzes = ONLY the skills extracted from THIS user's
+  // current resume analysis (no hardcoded/default/global skill lists).
+  const detectedSkills = (() => {
+    const raw = analysis?.resume_skills;
+    if (!Array.isArray(raw)) return [];
+    const cleaned = raw.filter((s) => typeof s === "string" && s.trim().length > 0).map((s) => s.trim());
+    return [...new Set(cleaned)];
+  })();
+  const skillsDetected = detectedSkills.length;
   const quizzesTaken = quizResults.length;
   const lastAnalysis = analyzedAt ? new Date(analyzedAt).toLocaleDateString() : "Not analysed yet";
 
@@ -402,38 +410,45 @@ export default function ResumeAnalyser() {
                   </Card>
                 )}
 
-                {/* Skills Detected */}
-                {analysis.resume_skills?.length > 0 && (
-                  <section id="skills-detected" className="scroll-mt-28">
-                    <Card className="p-5 shadow-premium">
-                      <SectionHeading
-                        icon={<FileText size={18} />}
-                        title="Skills Detected"
-                        subtitle={`${analysis.resume_skills.length} skills identified from your resume`}
-                      />
-                      <div className="flex flex-wrap gap-2">
-                        {analysis.resume_skills.map((skill) => (
-                          <SkillBadge key={skill} name={skill} />
-                        ))}
-                      </div>
-                      <div className="mt-5 pt-5 border-t border-stone-100 dark:border-stone-700">
-                        <p className="text-label mb-3">Test Your Knowledge</p>
+                {/* Skills Detected — badges and quiz buttons come only from
+                    the skills extracted from this user's current resume */}
+                <section id="skills-detected" className="scroll-mt-28">
+                  <Card className="p-5 shadow-premium">
+                    <SectionHeading
+                      icon={<FileText size={18} />}
+                      title="Skills Detected"
+                      subtitle={skillsDetected > 0 ? `${skillsDetected} skills identified from your resume` : "No skills detected from this resume"}
+                    />
+                    {skillsDetected > 0 ? (
+                      <>
                         <div className="flex flex-wrap gap-2">
-                          {analysis.resume_skills.map((skill) => (
-                            <Link
-                              key={skill}
-                              to={`/quiz/${encodeURIComponent(skill)}`}
-                              className="inline-flex items-center gap-1.5 btn-primary !py-1.5 !px-3.5 !text-xs font-semibold shadow-sm"
-                            >
-                              <ClipboardList size={15} />
-                              Take Quiz: {skill}
-                            </Link>
+                          {detectedSkills.map((skill) => (
+                            <SkillBadge key={skill} name={skill} />
                           ))}
                         </div>
-                      </div>
-                    </Card>
-                  </section>
-                )}
+                        <div className="mt-5 pt-5 border-t border-stone-100 dark:border-stone-700">
+                          <p className="text-label mb-3">Test Your Knowledge</p>
+                          <div className="flex flex-wrap gap-2">
+                            {detectedSkills.map((skill) => (
+                              <Link
+                                key={skill}
+                                to={`/quiz/${encodeURIComponent(skill)}`}
+                                className="inline-flex items-center gap-1.5 btn-primary !py-1.5 !px-3.5 !text-xs font-semibold shadow-sm"
+                              >
+                                <ClipboardList size={15} />
+                                Take Quiz: {skill}
+                              </Link>
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <p className="text-sm text-stone-500 dark:text-stone-400">
+                        No skills detected from this resume. Re-analyse your resume to extract skills and unlock quizzes.
+                      </p>
+                    )}
+                  </Card>
+                </section>
 
                 {/* Skill Gaps */}
                 {analysis.skill_gaps?.length > 0 && (

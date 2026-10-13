@@ -121,9 +121,8 @@ export default function Skills() {
     e.preventDefault();
     setTError("");
     if (!tName.trim()) { setTError("Skill name is required"); return; }
-    if (!tVideo) { setTError("Demo video is required"); return; }
-    if (!ALLOWED_VIDEO.includes(tVideo.type)) { setTError("Demo video must be MP4, WebM, or OGG"); return; }
-    if (tVideo.size > 50 * 1024 * 1024) { setTError("Demo video must be under 50 MB"); return; }
+    if (tVideo && !ALLOWED_VIDEO.includes(tVideo.type)) { setTError("Demo video must be MP4, WebM, or OGG"); return; }
+    if (tVideo && tVideo.size > 50 * 1024 * 1024) { setTError("Demo video must be under 50 MB"); return; }
     for (const f of tCerts) {
       if (!ALLOWED_CERT.includes(f.type)) { setTError(`Certificate "${f.name}" must be PDF, PNG, JPG, or WebP`); return; }
       if (f.size > 10 * 1024 * 1024) { setTError(`Certificate "${f.name}" must be under 10 MB`); return; }
@@ -136,7 +135,7 @@ export default function Skills() {
     try {
       const fd = new FormData();
       fd.append("skill_name", tName.trim());
-      fd.append("demo_video", tVideo);
+      if (tVideo) fd.append("demo_video", tVideo);
       for (const f of tCerts) fd.append("certificates", f);
       for (const f of tExpCerts) fd.append("experience_certificates", f);
       const skill = await api.addTeachingSkill(fd);
@@ -324,7 +323,7 @@ export default function Skills() {
                     </div>
                   </div>
                   <div className="text-xs text-stone-500 dark:text-stone-400 space-y-1">
-                    <p>Demo: {s.demo_video_url ? <a href={s.demo_video_url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a> : <span className="text-rose-500">Missing</span>}</p>
+                    <p>Demo: {s.demo_video_url ? <a href={s.demo_video_url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a> : <span className="text-stone-400 dark:text-stone-500">Not uploaded (optional)</span>}</p>
                     <CertificateList certs={s.certificates} label="Certificates" />
                     <CertificateList certs={s.experience_certificates} label="Experience Certificates" />
                     {(!s.certificates || s.certificates.length === 0) && <p>Certificates: <span className="text-stone-400 dark:text-stone-500">None</span></p>}
@@ -368,7 +367,7 @@ export default function Skills() {
                 </datalist>
                 <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">Select from common skills or type your own</p>
               </div>
-              <FileInput id="t-video-input" label="Demo video" accept="video/*" hint="MP4, WebM, or OGG. Max 50 MB." onChange={(e) => setTVideo(e.target.files?.[0] || null)} />
+              <FileInput id="t-video-input" label="Demo Video (Optional)" accept="video/*" hint="Recommended for better AI matching. MP4, WebM, or OGG. Max 50 MB." onChange={(e) => setTVideo(e.target.files?.[0] || null)} />
               <FileInput id="t-certs-input" label="Certificates (optional)" accept=".pdf,image/*" hint="PDF, PNG, JPG, or WebP. Max 10 MB each. Select multiple files." multiple onChange={(e) => setTCerts(Array.from(e.target.files || []))} />
               <FileInput id="t-exp-certs-input" label="Experience Certificates (optional)" accept=".pdf,image/*" hint="Proof of work experience. Select multiple files." multiple onChange={(e) => setTExpCerts(Array.from(e.target.files || []))} />
               <div className="flex gap-3">
@@ -508,7 +507,7 @@ export default function Skills() {
 
             {/* Demo video */}
             <div>
-              <FileInput label="Replace demo video" accept="video/*" onChange={(e) => setEditVideo(e.target.files?.[0] || null)} />
+              <FileInput label="Replace demo video (Optional)" accept="video/*" hint="Recommended for better AI matching. MP4, WebM, or OGG. Max 50 MB." onChange={(e) => setEditVideo(e.target.files?.[0] || null)} />
               {editing.demo_video_url && !editVideo && <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">Current: <a href={editing.demo_video_url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a></p>}
             </div>
 

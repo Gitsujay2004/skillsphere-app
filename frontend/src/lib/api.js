@@ -1,3 +1,5 @@
+import { parsePdfResponse } from "./downloadFilename.mjs";
+
 const BASE = "/api";
 
 function getToken() {
@@ -248,6 +250,15 @@ export const api = {
       throw new Error(detail || `Failed to download notes (${res.status})`);
     }
     return res.blob();
+  },
+
+  // Video Notes — generate a PDF from a recorded live session (Stage 6 pipeline)
+  downloadVideoNotesPdf: async (liveSessionId) => {
+    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/video-notes/pdf`, {
+      method: "POST",
+      headers: { ...authHeaders() },
+    });
+    return parsePdfResponse(res);
   },
 
   // Notifications

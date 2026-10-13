@@ -203,19 +203,19 @@ async def get_skills(user: User = Depends(get_current_user)):
 @router.post("/teach", status_code=status.HTTP_201_CREATED)
 async def add_teaching_skill(
     skill_name: str = Form(...),
-    demo_video: UploadFile = File(...),
+    demo_video: Optional[UploadFile] = File(None),
     certificates: list[UploadFile] = File(default=[]),
     experience_certificates: list[UploadFile] = File(default=[]),
     user: User = Depends(get_current_user),
 ):
-    if not demo_video:
-        raise HTTPException(status_code=400, detail="Demo video is required")
-
+    # Demo video is OPTIONAL — it only improves AI matching when present.
     for s in user.skills_teaching:
         if s.skill_name.lower() == skill_name.lower():
             raise HTTPException(status_code=400, detail="Skill already exists in your teaching list")
 
-    video_url = await _save_upload(demo_video, VIDEO_DIR, ALLOWED_VIDEO, MAX_VIDEO)
+    video_url = None
+    if demo_video and demo_video.filename:
+        video_url = await _save_upload(demo_video, VIDEO_DIR, ALLOWED_VIDEO, MAX_VIDEO)
 
     cert_entries = []
     for f in certificates:

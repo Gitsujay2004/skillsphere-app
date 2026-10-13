@@ -24,6 +24,31 @@ class QuizSubmitRequest(BaseModel):
     answers: list[int]
 
 
+def get_detected_quiz_skills(user: User) -> list[str]:
+    """Skills extracted from the CURRENT user's latest resume analysis.
+
+    This is the single source of truth for which skills a quiz may be
+    generated for. It is never a hardcoded, default, or global skill list.
+    """
+    analysis = user.resume_analysis if isinstance(user.resume_analysis, dict) else {}
+    raw = analysis.get("resume_skills") or []
+    if not isinstance(raw, list):
+        return []
+    return [s.strip() for s in raw if isinstance(s, str) and s.strip()]
+
+
+def match_detected_skill(detected: list[str], requested: str) -> str | None:
+    """Return the canonical detected skill matching `requested` (case-insensitive),
+    or None when the skill is not part of the current resume analysis."""
+    wanted = (requested or "").strip().casefold()
+    if not wanted:
+        return None
+    for skill in detected:
+        if skill.casefold() == wanted:
+            return skill
+    return None
+
+
 QUIZ_PROMPT = """You are a technical interview coach. Generate a skill quiz for the following:
 
 Skill: {skill}
@@ -58,10 +83,23 @@ async def generate_quiz(
     regenerate: bool = Query(False),
     user: User = Depends(get_current_user),
 ):
+    detected_skills = get_detected_quiz_skills(user)
+    if not detected_skills:
+        raise HTTPException(
+            status_code=400,
+            detail="No skills detected from your resume — upload and analyse your resume before taking a quiz",
+        )
+    skill = match_detected_skill(detected_skills, body.skill)
+    if skill is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"'{body.skill.strip()}' is not a skill detected in your resume — only detected resume skills can be quizzed",
+        )
+
     if not regenerate:
         cached = await QuizCache.find_one(
             QuizCache.user_id == str(user.id),
-            QuizCache.skill == body.skill,
+            QuizCache.skill == skill,
         )
         if cached:
             return {"questions": cached.questions, "cached": True}
@@ -73,7 +111,7 @@ async def generate_quiz(
     try:
         response = model.generate_content(
             QUIZ_PROMPT.format(
-                skill=body.skill,
+                skill=skill,
                 experience_level=user.experience_level,
             )
         )
@@ -98,7 +136,7 @@ async def generate_quiz(
 
     existing = await QuizCache.find_one(
         QuizCache.user_id == str(user.id),
-        QuizCache.skill == body.skill,
+        QuizCache.skill == skill,
     )
     if existing:
         existing.questions = questions
@@ -108,7 +146,7 @@ async def generate_quiz(
     else:
         cache = QuizCache(
             user_id=str(user.id),
-            skill=body.skill,
+            skill=skill,
             experience_level=user.experience_level,
             questions=questions,
         )

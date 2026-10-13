@@ -129,7 +129,7 @@ export default function Register() {
               autoComplete="email"
             />
 
-            <Input label="Phone Number" name="phone_number" type="tel" inputMode="numeric" value={form.phone_number} onChange={handleChange} onBlur={handleBlur} error={showFieldError("phone_number") ? errors.phone_number : ""} valid={Boolean(form.phone_number) && !errors.phone_number} required placeholder="1234567890" autoComplete="tel-national" />
+            <Input label="Phone Number" name="phone_number" type="tel" inputMode="numeric" value={form.phone_number} onChange={handleChange} onBlur={handleBlur} error={showFieldError("phone_number") ? errors.phone_number : ""} valid={Boolean(form.phone_number) && !errors.phone_number} required placeholder="9876543210" autoComplete="tel-national" hint="We'll text you a 6-digit OTP to verify your account" />
 
             <PasswordInput
               label="Password"

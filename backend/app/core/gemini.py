@@ -7,12 +7,25 @@ logger = logging.getLogger(__name__)
 
 _configured = False
 
-# Ordered list of models to try.  The first entry is the preferred model;
-# subsequent entries are fallbacks used when the primary raises a NotFound error.
-_MODEL_CANDIDATES = [
+# Ordered fallback models, tried after GEMINI_MODEL.  The first entry is the
+# historical default used when GEMINI_MODEL is unset.
+_FALLBACK_MODELS = [
     "gemini-3.5-flash",
     "gemini-flash-latest",
 ]
+
+
+def _model_candidates() -> list[str]:
+    """Candidate models in priority order: GEMINI_MODEL first (when set),
+    then the fallbacks, without duplicates."""
+    candidates: list[str] = []
+    configured = (settings.gemini_model or "").strip()
+    if configured:
+        candidates.append(configured)
+    for model in _FALLBACK_MODELS:
+        if model not in candidates:
+            candidates.append(model)
+    return candidates
 
 _active_model_name: str | None = None
 
@@ -30,7 +43,7 @@ def _ensure_configured():
 
 
 def _resolve_model_name() -> str:
-    """Return the first model name from ``_MODEL_CANDIDATES`` that is actually
+    """Return the first model name from ``_model_candidates()`` that is actually
     available for ``generateContent``.  Results are cached so the network call
     only happens once per process.
 
@@ -40,6 +53,8 @@ def _resolve_model_name() -> str:
     global _active_model_name
     if _active_model_name is not None:
         return _active_model_name
+
+    candidates = _model_candidates()
 
     available_names: set[str] = set()
     try:
@@ -51,7 +66,7 @@ def _resolve_model_name() -> str:
     except Exception:
         logger.debug("Could not enumerate models via API; will try candidates directly")
 
-    for candidate in _MODEL_CANDIDATES:
+    for candidate in candidates:
         if candidate in available_names:
             _active_model_name = candidate
             logger.info("[GEMINI] Resolved active model: %s", candidate)
@@ -59,7 +74,7 @@ def _resolve_model_name() -> str:
 
     # None of the candidates were found in the list — pick the first anyway
     # and let the caller handle a potential 404 at request time.
-    _active_model_name = _MODEL_CANDIDATES[0]
+    _active_model_name = candidates[0]
     logger.warning(
         "[GEMINI] None of the candidate models were found in the API model list. "
         "Falling back to %s.  If this fails at runtime, run list_models.py to "
@@ -93,13 +108,14 @@ def get_gemini_vision_model():
 def generate_with_fallback(prompt, *, generation_config=None, safety_settings=None):
     """Send *prompt* to the preferred Gemini model.  If a ``NotFound`` error
     is raised (model deprecated), automatically retry once with the next
-    candidate in ``_MODEL_CANDIDATES``.
+    candidate from ``_model_candidates()``.
 
     Returns the response object on success, or re-raises on final failure.
     """
     global _active_model_name
 
-    for idx, candidate in enumerate(_MODEL_CANDIDATES):
+    candidates = _model_candidates()
+    for idx, candidate in enumerate(candidates):
         if not _ensure_configured():
             return None
         model = genai.GenerativeModel(candidate)
@@ -115,11 +131,11 @@ def generate_with_fallback(prompt, *, generation_config=None, safety_settings=No
             return response
         except Exception as exc:
             is_notfound = "404" in str(exc) or "NotFound" in type(exc).__name__
-            if is_notfound and idx < len(_MODEL_CANDIDATES) - 1:
+            if is_notfound and idx < len(candidates) - 1:
                 logger.warning(
                     "[GEMINI] Model %s returned NotFound — retrying with %s",
                     candidate,
-                    _MODEL_CANDIDATES[idx + 1],
+                    candidates[idx + 1],
                 )
                 continue
             raise
@@ -154,7 +170,8 @@ def log_available_models():
         else:
             logger.warning(
                 "[STARTUP] Configured model '%s' was NOT found in available models. "
-                "Update _MODEL_CANDIDATES in app/core/gemini.py.  Available: %s",
+                "Update GEMINI_MODEL in backend/.env or _FALLBACK_MODELS in "
+                "app/core/gemini.py.  Available: %s",
                 resolved,
                 flash_models or all_models,
             )

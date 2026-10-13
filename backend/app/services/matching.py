@@ -14,14 +14,23 @@ EXPERIENCE_SCORES = {"Beginner": 1, "Intermediate": 2, "Expert": 3}
 
 LOCAL_WEIGHTS = {"rating": 0.4, "experience": 0.3, "video_quality": 0.3}
 
+# Demo video is OPTIONAL. This neutral score (on the same 0-10 scale Gemini
+# returns) is used for the demo-video component when the user has not uploaded
+# a video, or when Gemini analysis of the video failed for any reason.
+DEFAULT_VIDEO_SCORE = 5.0
+
 MATCH_CACHE_TTL_SECONDS = 24 * 60 * 60
+
+# Bump when candidate eligibility / payload format changes so stale cached
+# match lists (written by older logic) are recomputed instead of served.
+MATCH_CACHE_VERSION = 2
 
 
 def _matches_signature(user: User) -> str:
     """Canonical signature of the inputs that drive match scoring."""
     teaching = sorted(s.skill_name.lower().strip() for s in user.skills_teaching)
     learning = sorted(s.lower().strip() for s in user.skills_learning)
-    return "::".join(teaching) + "|" + "::".join(learning)
+    return f"v{MATCH_CACHE_VERSION}|" + "::".join(teaching) + "|" + "::".join(learning)
 
 
 def invalidate_matches_cache(user: User) -> None:
@@ -40,6 +49,17 @@ async def _cache_matches(user: User, signature: str, matches: list) -> None:
     await user.save()
 
 
+def _dedupe_and_sort(matches: list[dict]) -> list[dict]:
+    """One entry per user (highest score wins), ordered score high → low."""
+    best: dict[str, dict] = {}
+    for m in matches:
+        uid = str(m.get("user_id"))
+        prev = best.get(uid)
+        if prev is None or (m.get("score") or 0) > (prev.get("score") or 0):
+            best[uid] = m
+    return sorted(best.values(), key=lambda x: x.get("score") or 0, reverse=True)
+
+
 def _local_score(candidate: dict) -> float:
     rating = candidate.get("rating") or 0
     rating_norm = rating / 5.0
@@ -48,7 +68,7 @@ def _local_score(candidate: dict) -> float:
     exp_norm = EXPERIENCE_SCORES.get(exp, 1) / 3.0
 
     vq = candidate.get("video_quality_score")
-    vq_norm = (vq / 10.0) if vq is not None else 0.5
+    vq_norm = (vq / 10.0) if vq is not None else DEFAULT_VIDEO_SCORE / 10.0
 
     has_cert = 0.05 if candidate.get("has_certificate") else 0.0
 
@@ -58,6 +78,21 @@ def _local_score(candidate: dict) -> float:
         + LOCAL_WEIGHTS["video_quality"] * vq_norm
         + has_cert
     )
+
+
+def _effective_video_score(skill: TeachingSkill) -> float:
+    """Demo-video component used for ranking this teaching skill.
+
+    - Gemini-generated score → when analysis succeeded (cached on the skill).
+    - DEFAULT_VIDEO_SCORE (5.0/10) → when no demo video exists, or when the
+      Gemini analysis failed. A failure is intentionally NOT persisted so a
+      later match run can retry the analysis.
+
+    Users are never excluded or zero-scored for missing a demo video.
+    """
+    if skill.video_quality_score is not None:
+        return float(skill.video_quality_score)
+    return DEFAULT_VIDEO_SCORE
 
 
 async def _db_filter(user: User) -> list[User]:
@@ -79,9 +114,16 @@ async def _db_filter(user: User) -> list[User]:
     # Skill-driven prefilter (instead of "first N users"): query users whose
     # nested teaching/learning skill lists intersect the current user's skills.
     # This keeps the candidate pool personalized and avoids a global truncation.
+    # Patterns are case-insensitive to match the case-insensitive comparison
+    # done in Python below (a plain `$in` on lowercased names would silently
+    # drop users whose stored skill is e.g. "Python").
     collection = User.get_motor_collection()
-    teach_names = [s.lower() for s in user_learning]
-    learn_names = [s.lower() for s in user_teaching]
+    teach_names = [
+        re.compile(f"^{re.escape(s)}$", re.IGNORECASE) for s in user_learning
+    ]
+    learn_names = [
+        re.compile(f"^{re.escape(s)}$", re.IGNORECASE) for s in user_teaching
+    ]
 
     query = {
         "email_verified": True,
@@ -231,6 +273,31 @@ async def _gemini_rank(candidates_data: list[dict], learner_context: dict) -> li
     return []
 
 
+def _local_match_entries(
+    candidates_data: list[dict], candidates: list, exclude_user_id: str
+) -> list[dict]:
+    """Build score/reason entries for eligible candidates using local weighting."""
+    entries = []
+    for c in candidates_data:
+        if c["user_id"] == exclude_user_id:
+            continue
+        candidate = next(
+            (x for x in candidates if str(x.id) == c["user_id"]), None
+        )
+        if not candidate:
+            continue
+        entries.append({
+            "user_id": c["user_id"],
+            "name": candidate.name,
+            "location": candidate.location,
+            "experience_level": candidate.experience_level,
+            "profile_photo": candidate.profile_photo,
+            "score": round(_local_score(c) * 100, 1),
+            "reason": _build_local_reason(c),
+        })
+    return entries
+
+
 async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = False) -> list[dict]:
     user = await User.get(user_id)
     if not user:
@@ -252,7 +319,7 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
             updated_at = updated_at.astimezone(timezone.utc).replace(tzinfo=None)
         age = (datetime.utcnow() - updated_at).total_seconds()
         if age < MATCH_CACHE_TTL_SECONDS:
-            return list(user.cached_matches)[:limit]
+            return _dedupe_and_sort(list(user.cached_matches))[:limit]
 
     # ── Step 1: DB Filter ──
     candidates = await _db_filter(user)
@@ -260,13 +327,24 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
         return []
 
     # ── Step 3: Video Quality Scoring (before ranking, so scores are available) ──
+    # Demo video is OPTIONAL: Gemini is only called when a demo video exists.
+    # If the analysis fails for any reason (API error, timeout, invalid
+    # response, unsupported video, parsing/model error, temporary failure) we
+    # log a warning and keep matching going — the skill simply falls back to
+    # DEFAULT_VIDEO_SCORE (5.0/10) via _effective_video_score().
     for candidate in candidates:
         for skill in candidate.skills_teaching:
-            if skill.video_quality_score is None and skill.demo_video_url:
+            if skill.video_quality_score is not None or not skill.demo_video_url:
+                continue
+            try:
                 score = await _score_video_quality(skill.demo_video_url, skill.skill_name)
                 if score is not None:
                     skill.video_quality_score = score
                     await candidate.save()
+            except Exception as e:
+                logger.warning(
+                    f"Demo video analysis failed for {skill.demo_video_url}: {e}"
+                )
 
     # ── Step 2: Build candidate data for Gemini ──
     user_learning = {s.lower() for s in user.skills_learning}
@@ -275,6 +353,8 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
     candidates_data = []
     for c in candidates:
         relevant_skills = []
+
+        # Direction 1: candidate teaches something the current user wants to learn.
         for s in c.skills_teaching:
             if s.skill_name.lower() in user_learning:
                 relevant_skills.append({
@@ -282,22 +362,30 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
                     "rating": s.rating_avg,
                     "sessions_taught": s.sessions_taught,
                     "has_certificate": len(s.certificates) > 0,
-                    "video_quality_score": s.video_quality_score,
+                    "video_quality_score": _effective_video_score(s),
+                    "match_direction": "they_teach_you",
                 })
 
-        if not relevant_skills and c.skills_teaching:
-            teach_names = {s.skill_name.lower() for s in c.skills_teaching}
-            overlap = teach_names & {s.lower() for s in user.skills_learning}
-            if overlap:
-                for s in c.skills_teaching:
-                    if s.skill_name.lower() in overlap:
-                        relevant_skills.append({
-                            "skill_name": s.skill_name,
-                            "rating": s.rating_avg,
-                            "sessions_taught": s.sessions_taught,
-                            "has_certificate": len(s.certificates) > 0,
-                            "video_quality_score": s.video_quality_score,
-                        })
+        # Direction 2: candidate wants to learn something the current user
+        # teaches. _db_filter treats these users as eligible, so they must
+        # reach the ranking stage too — dropping them here shrank the Gemini
+        # payload (e.g. 4 eligible candidates down to 1).
+        if not relevant_skills:
+            best_teach = (
+                max(c.skills_teaching, key=lambda s: s.rating_avg or 0)
+                if c.skills_teaching
+                else None
+            )
+            for sk in c.skills_learning:
+                if sk.lower() in user_teaching:
+                    relevant_skills.append({
+                        "skill_name": sk,
+                        "rating": best_teach.rating_avg if best_teach else None,
+                        "sessions_taught": best_teach.sessions_taught if best_teach else 0,
+                        "has_certificate": len(best_teach.certificates) > 0 if best_teach else False,
+                        "video_quality_score": _effective_video_score(best_teach) if best_teach else DEFAULT_VIDEO_SCORE,
+                        "match_direction": "they_learn_from_you",
+                    })
 
         if not relevant_skills:
             continue
@@ -313,7 +401,7 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
             "best_skill": best["skill_name"],
             "rating": best.get("rating"),
             "has_certificate": best.get("has_certificate", False),
-            "video_quality_score": best.get("video_quality_score"),
+            "video_quality_score": best.get("video_quality_score", DEFAULT_VIDEO_SCORE),
         })
 
     if not candidates_data:
@@ -329,7 +417,9 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
         "location": user.location,
     }
     # ── Step 2: Gemini Ranking ──
+    logger.debug("[AI MATCH] Candidate count before ranking: %d", len(candidates_data))
     gemini_results = await _gemini_rank(candidates_data, learner_context)
+    local_entries = _local_match_entries(candidates_data, candidates, current_user_id)
 
     if gemini_results:
         user_map = {str(c.id): c for c in candidates}
@@ -348,30 +438,24 @@ async def get_matches_for_user(user_id: str, limit: int = 20, force: bool = Fals
                     "score": r["score"],
                     "reason": r["reason"],
                 })
+
+        # Gemini may rank fewer candidates than are eligible. Top up with the
+        # locally-scored eligible candidates it did not rank so every eligible
+        # user is considered (5+ eligible → 5 results, never fake ones).
+        ranked_ids = {m["user_id"] for m in ranked}
+        ranked.extend(e for e in local_entries if e["user_id"] not in ranked_ids)
+        ranked = _dedupe_and_sort(ranked)
+        logger.debug(
+            "[AI MATCH] After AI ranking: gemini=%d final=%d",
+            len(gemini_results),
+            len(ranked),
+        )
         await _cache_matches(user, signature, ranked)
         return ranked[:limit]
 
     # ── Step 4: Fallback — Local weighted sort (already skill-filtered candidates) ──
-    local_ranked = []
-    for c in candidates_data:
-        if c["user_id"] == current_user_id:
-            continue
-        score = _local_score(c) * 100
-        candidate = next(
-            (x for x in candidates if str(x.id) == c["user_id"]), None
-        )
-        if candidate:
-            local_ranked.append({
-                "user_id": c["user_id"],
-                "name": candidate.name,
-                "location": candidate.location,
-                "experience_level": candidate.experience_level,
-                "profile_photo": candidate.profile_photo,
-                "score": round(score, 1),
-                "reason": _build_local_reason(c),
-            })
-
-    local_ranked.sort(key=lambda x: x["score"], reverse=True)
+    local_ranked = _dedupe_and_sort(local_entries)
+    logger.debug("[AI MATCH] Local fallback returned: %d", len(local_ranked))
     await _cache_matches(user, signature, local_ranked)
     return local_ranked[:limit]
 

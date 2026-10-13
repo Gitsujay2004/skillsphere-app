@@ -3,6 +3,7 @@ import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
+import { triggerDownload } from "../lib/downloadFilename.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import RateSessionModal from "../components/RateSessionModal.jsx";
 import Card from "../ui/Card.jsx";
@@ -11,7 +12,7 @@ import Badge from "../ui/Badge.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner, { SkeletonList } from "../ui/Spinner.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
-import { Calendar, Clock, MonitorPlay, Star, X } from "lucide-react";
+import { Calendar, Clock, FileText, MonitorPlay, Star, X } from "lucide-react";
 import {
   formatDateTime,
   getTimeUntilSession,
@@ -28,6 +29,8 @@ export default function LiveSessions() {
   const [cancellingId, setCancellingId] = useState(null);
   const [confirmCancelId, setConfirmCancelId] = useState(null);
   const [rateSession, setRateSession] = useState(null);
+  const [videoPdfId, setVideoPdfId] = useState(null);
+  const [videoPdfNotice, setVideoPdfNotice] = useState(null);
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 30000);
@@ -77,6 +80,26 @@ export default function LiveSessions() {
       console.error("Failed to cancel session:", err);
     } finally {
       setCancellingId(null);
+    }
+  }
+
+  async function handleGenerateVideoPdf(session) {
+    if (videoPdfId) return; // one generation at a time — ignore duplicate clicks
+    setVideoPdfId(session.id);
+    setVideoPdfNotice(null);
+    try {
+      const { blob, filename } = await api.downloadVideoNotesPdf(session.id);
+      const fallbackName = `${(session.skill || "session").replace(/[^\w.-]+/g, "_")}_video_notes.pdf`;
+      triggerDownload(blob, filename || fallbackName);
+      setVideoPdfNotice({ type: "success", sessionId: session.id, message: "PDF download started." });
+    } catch (err) {
+      setVideoPdfNotice({
+        type: "error",
+        sessionId: session.id,
+        message: err.message || "Failed to generate the PDF. Please try again.",
+      });
+    } finally {
+      setVideoPdfId(null);
     }
   }
 
@@ -259,6 +282,38 @@ export default function LiveSessions() {
                           >
                             {hasNotes ? "View Session Notes" : "Generate Notes"}
                           </Link>
+
+                          {session.has_recording && (
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              className="w-full"
+                              loading={videoPdfId === session.id}
+                              disabled={videoPdfId !== null && videoPdfId !== session.id}
+                              onClick={() => handleGenerateVideoPdf(session)}
+                            >
+                              {videoPdfId === session.id ? (
+                                "Generating PDF…"
+                              ) : (
+                                <>
+                                  <FileText size={14} />
+                                  Video to PDF
+                                </>
+                              )}
+                            </Button>
+                          )}
+
+                          {videoPdfNotice?.sessionId === session.id && (
+                            <p
+                              className={`text-xs text-center ${
+                                videoPdfNotice.type === "success"
+                                  ? "text-mint-600 dark:text-mint-400"
+                                  : "text-rose-600 dark:text-rose-400"
+                              }`}
+                            >
+                              {videoPdfNotice.message}
+                            </p>
+                          )}
 
                           {session.my_role === "student" && session.effective_status === "completed" && !session.has_reviewed && (
                             <button

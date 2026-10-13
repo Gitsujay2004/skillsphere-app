@@ -2,17 +2,23 @@
 different, personalized match results — never the same shared set.
 
 Run from backend/:
-    venv\\Scripts\\activate
-    python test_matching_personalization.py
+    venv\\Scripts\\python.exe tests\\test_matching_personalization.py
 
 This creates temporary users in the configured database and removes them on
 completion (best-effort cleanup).
 """
 import asyncio
 import logging
+import os
 import sys
 
 logging.basicConfig(level=logging.WARNING)
+
+# `app` lives in backend/app — one level up from this file (backend/tests/),
+# so direct execution from the backend directory works too.
+BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BACKEND_DIR not in sys.path:
+    sys.path.insert(0, BACKEND_DIR)
 
 from app.core.database import init_db
 from app.models.user import User, TeachingSkill
