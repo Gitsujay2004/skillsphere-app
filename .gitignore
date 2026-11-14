@@ -1,0 +1,11 @@
+venv/
+.env
+__pycache__/
+*.pyc
+node_modules/
+dist/
+
+# Local HTTPS development certificates (mkcert) - never commit the private key
+certs/*.pem
+**/certs/*.pem
+frontend/certs/
