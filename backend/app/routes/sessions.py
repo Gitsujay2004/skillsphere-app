@@ -49,7 +49,7 @@ async def _require_participant(session_id: str, user: User) -> Session:
 
 
 async def _session_dict(session: Session, user: User) -> dict:
-    is_teacher = user.id == session.teacher_id
+    is_teacher = str(user.id) == str(session.teacher_id)
 
     existing_review = await Review.find_one(
         Review.session_id == session.id,
@@ -119,12 +119,14 @@ async def session_stats(user: User = Depends(get_current_user)):
         elif str(doc.get("teacher_id")) == uid_str:
             sessions_as_teacher += 1
 
-    taught_skills = sorted({
+    from app.services.skill_progress import unique_skill_names
+
+    taught_skills = sorted(unique_skill_names(
         doc.get("skill") for doc in raw_sessions
         if doc.get("skill")
         and str(doc.get("teacher_id")) == uid_str
         and str(doc.get("teacher_id")) != str(doc.get("learner_id"))
-    })
+    ), key=str.lower)
 
     # ── Live classroom sessions — count the completed ones too ──
     from app.routes.live_sessions import (
@@ -147,7 +149,7 @@ async def session_stats(user: User = Depends(get_current_user)):
             continue
         if ls.teacher_id == uid:
             sessions_as_teacher += 1
-            taught_skills = sorted(set(taught_skills) | {ls.skill})
+            taught_skills = sorted(unique_skill_names([*taught_skills, ls.skill]), key=str.lower)
         elif ls.student_id == uid:
             sessions_as_learner += 1
 
@@ -156,13 +158,23 @@ async def session_stats(user: User = Depends(get_current_user)):
         SkillProgress.user_id == user.id,
         SkillProgress.status == "completed",
     ).to_list()
-    acquired_skills = sorted({p.skill_name for p in acquired})
+    acquired_skills = sorted(
+        unique_skill_names(p.skill_name for p in acquired),
+        key=str.lower,
+    )
 
-    in_progress = await SkillProgress.find(
-        SkillProgress.user_id == user.id,
-        SkillProgress.status == "in_progress",
-    ).to_list()
-    in_progress_skills = sorted({p.skill_name for p in in_progress})
+    # The active learning list is the source of truth for the "Learning" card.
+    # Progress documents can be missing (legacy/seeded skills) or stale (a
+    # session saved under an alias such as "java programing"), so counting
+    # in_progress documents here made the Dashboard disagree with Skills.
+    acquired_keys = {name.lower() for name in acquired_skills}
+    in_progress_skills = sorted(
+        (
+            name for name in unique_skill_names(user.skills_learning)
+            if name.lower() not in acquired_keys
+        ),
+        key=str.lower,
+    )
 
     return {
         "skills_learned_count": len(acquired_skills),
@@ -273,22 +285,51 @@ async def refresh_recommendations(user: User = Depends(get_current_user)):
 @router.get("")
 async def list_sessions(user: User = Depends(get_current_user)):
     uid = user.id
-    as_teacher = await Session.find(Session.teacher_id == uid).to_list()
-    as_learner = await Session.find(Session.learner_id == uid).to_list()
+    uid_str = str(uid)
+    raw_docs = [
+        doc async for doc in Session.get_motor_collection().find({
+            "$or": [
+                {"teacher_id": {"$in": [uid, uid_str]}},
+                {"learner_id": {"$in": [uid, uid_str]}},
+            ]
+        })
+    ]
 
     seen = set()
     sessions = []
-    for s in as_teacher + as_learner:
-        if s.id not in seen and str(s.teacher_id) != str(s.learner_id):
-            seen.add(s.id)
-            sessions.append(s)
+    for doc in raw_docs:
+        sid = str(doc.get("_id"))
+        if sid in seen:
+            continue
+        if str(doc.get("teacher_id")) == str(doc.get("learner_id")):
+            continue
+        data = dict(doc)
+        if not data.get("match_request_id"):
+            data["match_request_id"] = data.get("_id")
+        if data.get("notes") is None:
+            data["notes"] = ""
+        if data.get("practice_reviewed") is None:
+            data["practice_reviewed"] = False
+        if not data.get("created_at"):
+            data["created_at"] = datetime.utcnow()
+        if not data.get("updated_at"):
+            data["updated_at"] = data["created_at"]
+        try:
+            s = Session.model_validate(data)
+        except Exception:
+            continue
+        seen.add(sid)
+        sessions.append(s)
 
     sessions.sort(key=lambda s: s.created_at, reverse=True)
 
     results = []
     for s in sessions:
-        other_id = s.learner_id if user.id == s.teacher_id else s.teacher_id
-        other = await User.get(other_id)
+        other_id = s.learner_id if str(user.id) == str(s.teacher_id) else s.teacher_id
+        try:
+            other = await User.get(str(other_id))
+        except Exception:
+            other = None
         entry = await _session_dict(s, user)
         entry["other_user"] = {
             "id": str(other.id) if other else str(other_id),

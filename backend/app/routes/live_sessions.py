@@ -1,11 +1,15 @@
+import io
 import json
 import os
+import re
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, Query, Request
+from bson import ObjectId
+from bson.errors import InvalidId
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
@@ -40,6 +44,8 @@ class ScheduleBody(BaseModel):
     scheduled_time: str  # ISO format
     duration_minutes: int = 60
     session_id: Optional[str] = None
+    title: Optional[str] = None
+    description: Optional[str] = None
 
 
 class UpdateStatusBody(BaseModel):
@@ -51,6 +57,10 @@ class LiveReviewBody(BaseModel):
     feedback_text: str = ""
 
 
+class RecordingAccessBody(BaseModel):
+    shared_with_student: bool
+
+
 # ── helpers ───────────────────────────────────────────────────────
 
 async def _require_participant(live_session_id: str, user: User) -> LiveSession:
@@ -60,6 +70,63 @@ async def _require_participant(live_session_id: str, user: User) -> LiveSession:
     if user.id not in (ls.teacher_id, ls.student_id):
         raise HTTPException(status_code=403, detail="Not a participant of this live session")
     return ls
+
+
+def _session_clock_start(ls: LiveSession) -> Optional[datetime]:
+    """Reference instant used for capture offsets (class start, else first join)."""
+    started = getattr(ls, "class_started_at", None)
+    if isinstance(started, datetime):
+        return _ensure_utc_naive(started)
+    joins = [
+        _ensure_utc_naive(a.get("join_time"))
+        for a in (ls.attendance or [])
+        if isinstance(a.get("join_time"), datetime)
+    ]
+    if joins:
+        return min(joins)
+    if isinstance(ls.scheduled_time, datetime):
+        return _ensure_utc_naive(ls.scheduled_time)
+    return None
+
+
+def _offset_seconds(ls: LiveSession, when: Optional[datetime] = None) -> Optional[int]:
+    start = _session_clock_start(ls)
+    if start is None:
+        return None
+    moment = _ensure_utc_naive(when or datetime.utcnow())
+    return max(0, int((moment - start).total_seconds()))
+
+
+def _append_event(
+    ls: LiveSession,
+    event_type: str,
+    *,
+    user_id=None,
+    name: Optional[str] = None,
+    when: Optional[datetime] = None,
+    **extra,
+) -> dict:
+    """Append a timestamped entry to the session activity timeline."""
+    moment = _ensure_utc_naive(when or datetime.utcnow())
+    event = {
+        "type": event_type,
+        "timestamp": moment.isoformat() + "Z",
+        "offset_seconds": _offset_seconds(ls, moment),
+    }
+    if user_id is not None:
+        event["user_id"] = str(user_id)
+    if name:
+        event["name"] = name
+    for key, value in extra.items():
+        if value is not None:
+            event[key] = value
+
+    events = list(getattr(ls, "events", None) or [])
+    events.append(event)
+    if len(events) > 1000:
+        events = events[-800:]
+    ls.events = events
+    return event
 
 
 async def _find_user_live_sessions(user_id, filter_=None):
@@ -125,6 +192,13 @@ def _compute_effective_status(ls: LiveSession) -> str:
     if ls.status in ("completed", "cancelled", "expired"):
         return ls.status
 
+    # A teacher explicitly starting the class must win over the scheduled time
+    # window. Otherwise an early start (or a class running past its scheduled
+    # duration) still reports as "upcoming"/"expired", which hides the Join
+    # button from the other participant even though the room is live.
+    if ls.status == "live":
+        return "live"
+
     now = datetime.utcnow()
     scheduled = _ensure_utc_naive(ls.scheduled_time)
     window_end = scheduled + timedelta(minutes=ls.duration_minutes)
@@ -172,10 +246,22 @@ async def _finalize_live_session(ls: LiveSession) -> None:
     ls.updated_at = now
     await ls.save()
 
-    # learning progress: count the session toward the student's skill progress
+    # learning progress: count the session toward the student's skill progress.
+    # Reuse the student's learning-list spelling when the session skill is an
+    # alias ("java programing" vs "Java") so we do not create a stale second
+    # in_progress document that inflates the Dashboard count.
     try:
         from app.services.skill_progress import increment_progress
-        await increment_progress(ls.student_id, ls.skill)
+        from app.routes.skills import _skills_match
+
+        progress_skill = ls.skill
+        student = await User.get(ls.student_id)
+        if student:
+            for learned in student.skills_learning:
+                if _skills_match(learned, ls.skill):
+                    progress_skill = learned
+                    break
+        await increment_progress(ls.student_id, progress_skill)
     except Exception:
         logger.exception("Failed to increment skill progress for student %s on skill %s", ls.student_id, ls.skill)
 
@@ -199,20 +285,49 @@ async def _live_session_dict(ls: LiveSession, user: User) -> dict:
         enriched_attendance.append(entry)
 
     effective = _compute_effective_status(ls)
+    shared_with_student = bool(getattr(ls, "recording_shared_with_student", True))
+    raw_snapshots = getattr(ls, "screen_snapshots", None) or []
+    serialized_snapshots = []
+    for idx, snap in enumerate(raw_snapshots):
+        snap_id = str(snap.get("id") or snap.get("file_id") or idx)
+        snap_type = snap.get("type") or "screen"
+        serialized_snapshots.append({
+            "id": snap_id,
+            "file_id": str(snap.get("file_id") or ""),
+            "type": snap_type,
+            "offset_seconds": snap.get("offset_seconds"),
+            "label": snap.get("label") or f"{'Whiteboard' if snap_type == 'whiteboard' else 'Shared Screen'} Snapshot #{idx + 1}",
+            "source": snap.get("source") or "auto",
+            "captured_at": snap.get("captured_at"),
+            "width": snap.get("width"),
+            "height": snap.get("height"),
+            "image_url": f"/api/live-sessions/{ls.id}/snapshots/{snap_id}",
+        })
 
     return {
         "id": str(ls.id),
         "teacher_id": str(ls.teacher_id),
         "student_id": str(ls.student_id),
         "skill": ls.skill,
+        "title": ls.title,
+        "description": ls.description,
         "session_id": str(ls.session_id) if ls.session_id else None,
         "scheduled_time": _ensure_utc_naive(ls.scheduled_time).isoformat() + "Z",
         "duration_minutes": ls.duration_minutes,
         "status": ls.status,
         "effective_status": effective,
         "room_id": ls.room_id,
+        "class_started_at": _ensure_utc_naive(ls.class_started_at).isoformat() + "Z" if ls.class_started_at else None,
+        "events": getattr(ls, "events", None) or [],
         "recording_status": ls.recording_status,
         "has_recording": bool(ls.recording_file_id),
+        "recording_duration_seconds": getattr(ls, "recording_duration_seconds", None),
+        "recording_shared_with_student": shared_with_student,
+        "can_view_recording": bool(ls.recording_file_id) and (is_teacher or shared_with_student),
+        "screen_share_used": bool(getattr(ls, "screen_share_used", False) or serialized_snapshots),
+        "snapshot_count": len(serialized_snapshots),
+        "screen_snapshots": serialized_snapshots,
+        "transcript": getattr(ls, "transcript", None) or [],
         "has_notes": bool(ls.ai_notes),
         "ended_at": _ensure_utc_naive(ls.ended_at).isoformat() + "Z" if ls.ended_at else None,
         "my_role": "teacher" if is_teacher else "student",
@@ -261,19 +376,15 @@ async def list_live_sessions(user: User = Depends(get_current_user)):
 
 @router.get("/upcoming")
 async def upcoming_live_sessions(user: User = Depends(get_current_user)):
-    now = datetime.utcnow()
-
-    raw_docs = await _find_user_live_sessions(
-        user.id,
-        {"scheduled_time": {"$gte": now}, "status": {"$in": ["scheduled", "live"]}},
-    )
+    raw_docs = await _find_user_live_sessions(user.id)
 
     seen = set()
     sessions = []
     for ls in (_decode_live_session(d) for d in raw_docs):
         if ls is not None and ls.id not in seen:
-            seen.add(ls.id)
-            sessions.append(ls)
+            if _compute_effective_status(ls) in ("upcoming", "live"):
+                seen.add(ls.id)
+                sessions.append(ls)
 
     sessions.sort(key=lambda s: s.scheduled_time)
 
@@ -313,7 +424,19 @@ async def get_live_session(live_session_id: str, user: User = Depends(get_curren
 
 @router.post("", status_code=201)
 async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_current_user)):
-    # verify the student exists
+    from bson import ObjectId
+    from app.models.session import Session
+    from app.routes.match import find_accepted_connection
+    from app.routes.skills import _skills_match
+
+    skill_name = (body.skill or "").strip()
+    if not skill_name:
+        raise HTTPException(status_code=400, detail="Skill is required")
+
+    if not body.student_id or not ObjectId.is_valid(body.student_id):
+        raise HTTPException(status_code=400, detail="Invalid student ID")
+
+    # Verify the student exists
     student = await User.get(body.student_id)
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
@@ -321,36 +444,88 @@ async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_cur
     if str(body.student_id) == str(user.id):
         raise HTTPException(status_code=400, detail="Cannot schedule a session with yourself")
 
-    # verify there's an accepted match request between them for this skill
-    # Reuses the single source of truth for "is this pair connected" (the same
-    # relationship the profile page's "Connected!" status shows), matching the
-    # record the way get_user_profile does (ObjectId-to-ObjectId, both orientations
-    # of id storage handled) plus a tolerant skill comparison. Previously this
-    # endpoint reimplemented the check with a plain-string student_id comparison,
-    # which never matched an ObjectId-stored field and always raised.
-    from app.routes.match import find_accepted_connection
+    # Verify the authenticated user is a teacher for the selected skill
+    teacher_skills = [s.skill_name for s in (user.skills_teaching or []) if s.skill_name]
+    if not teacher_skills:
+        raise HTTPException(status_code=403, detail="Only teachers with teaching skills can schedule live sessions")
+
+    if not any(_skills_match(skill_name, ts) for ts in teacher_skills):
+        raise HTTPException(status_code=400, detail="Invalid skill or you do not teach this skill")
+
+    if body.session_id:
+        if not ObjectId.is_valid(body.session_id):
+            raise HTTPException(status_code=400, detail="Invalid session ID")
+        linked_session = await Session.get(body.session_id)
+        if not linked_session:
+            raise HTTPException(status_code=404, detail="Session not found")
+        if str(linked_session.teacher_id) != str(user.id):
+            raise HTTPException(status_code=403, detail="Only the teacher of this session can schedule a live session")
+        if str(linked_session.learner_id) != str(body.student_id):
+            raise HTTPException(status_code=400, detail="Session does not match the selected student")
+
+    # Verify an active teaching relationship exists for this student & skill
     match_req = await find_accepted_connection(
         learner_id=body.student_id,
         teacher_id=user.id,
-        skill=body.skill,
+        skill=skill_name,
     )
     if not match_req:
+        reverse_req = await find_accepted_connection(
+            learner_id=user.id,
+            teacher_id=body.student_id,
+            skill=skill_name,
+        )
+        if reverse_req:
+            raise HTTPException(status_code=403, detail="Only the teacher can schedule a session for this connection")
         raise HTTPException(status_code=400, detail="No accepted match request found for this skill between you and this student")
+
+    if body.duration_minutes < 15 or body.duration_minutes > 480:
+        raise HTTPException(status_code=400, detail="Duration must be between 15 and 480 minutes")
 
     try:
         scheduled_time = datetime.fromisoformat(body.scheduled_time.replace("Z", "+00:00"))
     except ValueError:
-        scheduled_time = datetime.fromisoformat(body.scheduled_time)
+        raise HTTPException(status_code=400, detail="Invalid scheduled date/time format")
 
     # Ensure stored as UTC-naive for consistent comparisons
     scheduled_time = _ensure_utc_naive(scheduled_time)
 
+    if scheduled_time <= datetime.utcnow():
+        raise HTTPException(status_code=400, detail="Scheduled date and time must be in the future")
+
+    # Prevent duplicate or overlapping sessions for either the teacher or the student
+    new_start = scheduled_time
+    new_end = scheduled_time + timedelta(minutes=body.duration_minutes)
+
+    existing_docs = await _find_user_live_sessions(user.id) + await _find_user_live_sessions(body.student_id)
+    seen_existing = set()
+    for doc in existing_docs:
+        doc_id = str(doc.get("_id"))
+        if doc_id in seen_existing:
+            continue
+        seen_existing.add(doc_id)
+        existing_ls = _decode_live_session(doc)
+        if existing_ls is None:
+            continue
+        if _compute_effective_status(existing_ls) not in ("upcoming", "live"):
+            continue
+        existing_start = _ensure_utc_naive(existing_ls.scheduled_time)
+        existing_end = existing_start + timedelta(minutes=existing_ls.duration_minutes)
+        if new_start < existing_end and existing_start < new_end:
+            if str(existing_ls.student_id) == str(body.student_id) and existing_start == new_start:
+                raise HTTPException(status_code=409, detail="A duplicate session with this student is already scheduled at this time")
+            raise HTTPException(status_code=409, detail="Scheduling conflict: another session overlaps this time slot")
+
+    title = (body.title or "").strip() or None
+    description = (body.description or "").strip() or None
     room_id = str(uuid.uuid4())
 
     ls = LiveSession(
         teacher_id=user.id,
         student_id=body.student_id,
-        skill=body.skill,
+        skill=skill_name,
+        title=title,
+        description=description,
         scheduled_time=scheduled_time,
         duration_minutes=body.duration_minutes,
         session_id=body.session_id,
@@ -360,11 +535,12 @@ async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_cur
 
     # create notification for the student
     from app.models.notification import Notification
+    notif_label = title or f"{skill_name} session"
     notif = Notification(
         user_id=body.student_id,
         type="session_scheduled",
         title="Live session scheduled",
-        message=f"{user.name} scheduled a {body.skill} session for {scheduled_time.strftime('%b %d, %Y at %I:%M %p')}",
+        message=f"{user.name} scheduled {notif_label} for {scheduled_time.strftime('%b %d, %Y at %I:%M %p')}",
         data={"live_session_id": str(ls.id)},
     )
     await notif.insert()
@@ -390,11 +566,15 @@ async def update_live_session_status(
             raise HTTPException(status_code=409, detail="This session has already ended and cannot be restarted")
         ls.status = "live"
         ls.recording_status = "recording"
+        if not ls.class_started_at:
+            ls.class_started_at = datetime.utcnow()
+        _append_event(ls, "class_started", user_id=user.id)
         ls.updated_at = datetime.utcnow()
         await ls.save()
         await classroom_manager.broadcast(room_id, {"type": "class_started", "from": str(user.id)})
         await classroom_manager.broadcast(room_id, {"type": "recording_status", "recording_status": "recording"})
     elif body.status == "completed":
+        _append_event(ls, "class_ended", user_id=user.id)
         await _finalize_live_session(ls)
         # Terminate the WebRTC room: notify the other participant and close their
         # signaling socket, and retire the room_id from the manager.
@@ -411,11 +591,16 @@ async def update_live_session_status(
     # notify the other participant
     from app.models.notification import Notification
     other_id = ls.student_id if user.id == ls.teacher_id else ls.teacher_id
+    is_starting = body.status == "live"
     notif = Notification(
         user_id=other_id,
-        type="session_started" if body.status == "live" else "system",
-        title=f"Live session {body.status}",
-        message=f"The {ls.skill} session has been {body.status}",
+        type="session_started" if is_starting else "system",
+        title="Live session started" if is_starting else f"Live session {body.status}",
+        message=(
+            f"{user.name} started the {ls.skill} session. Tap to join."
+            if is_starting
+            else f"The {ls.skill} session has been {body.status}"
+        ),
         data={"live_session_id": str(ls.id)},
     )
     await notif.insert()
@@ -473,12 +658,110 @@ async def submit_live_session_review(
     }
 
 
-# ── Recording upload (GridFS) ───────────────────────────────────
+async def _open_gridfs_stream(file_id_str: str):
+    """Validate an ObjectId string and open its GridFS download stream."""
+    try:
+        file_id = ObjectId(file_id_str)
+    except (InvalidId, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid media reference ID") from exc
+
+    gridfs = get_gridfs_bucket()
+    try:
+        stream = await gridfs.open_download_stream(file_id)
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail="Media file not found") from exc
+    return stream
+
+
+async def _read_gridfs_bytes(file_id_str: str) -> tuple[bytes, Optional[str]]:
+    stream = await _open_gridfs_stream(file_id_str)
+    meta = getattr(stream, "metadata", None)
+    content_type = None
+    if isinstance(meta, dict):
+        content_type = meta.get("contentType") or meta.get("content_type")
+    if not content_type:
+        content_type = getattr(stream, "content_type", None)
+
+    chunks = []
+    try:
+        while True:
+            chunk = await stream.read(256 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+    return b"".join(chunks), content_type
+
+
+async def _load_session_snapshot_images(ls: LiveSession, tz_offset_minutes: int = 0) -> list[dict]:
+    """Load captured screen-share snapshot bytes from GridFS for PDF rendering."""
+    from app.services.session_notes import _format_iso_local
+
+    snapshots = sorted(
+        getattr(ls, "screen_snapshots", None) or [],
+        key=lambda s: (s.get("offset_seconds") if isinstance(s.get("offset_seconds"), (int, float)) else 10**9),
+    )
+    images: list[dict] = []
+    for idx, snap in enumerate(snapshots):
+        file_id = snap.get("file_id")
+        if not file_id:
+            continue
+        try:
+            raw_bytes, _ = await _read_gridfs_bytes(str(file_id))
+        except HTTPException:
+            continue
+        except Exception as exc:
+            logger.warning("Session %s: failed reading snapshot %s: %s", ls.id, file_id, exc)
+            continue
+        if not raw_bytes:
+            continue
+        snap_type = snap.get("type") or "screen"
+        images.append({
+            "bytes": raw_bytes,
+            "type": snap_type,
+            "label": snap.get("label") or f"{'Whiteboard' if snap_type == 'whiteboard' else 'Shared Screen'} Snapshot #{idx + 1}",
+            "source": snap.get("source") or "auto",
+            "offset_seconds": snap.get("offset_seconds"),
+            "captured_at": _format_iso_local(snap.get("captured_at"), tz_offset_minutes) or str(snap.get("captured_at") or ""),
+        })
+    return images
+
+
+def _parse_optional_int(raw: Optional[str]) -> Optional[int]:
+    if raw is None or raw == "":
+        return None
+    try:
+        val = int(float(raw))
+        return val if val >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_optional_bool(raw: Optional[str]) -> Optional[bool]:
+    if raw is None or raw == "":
+        return None
+    lowered = str(raw).strip().lower()
+    if lowered in ("true", "1", "yes"):
+        return True
+    if lowered in ("false", "0", "no"):
+        return False
+    return None
+
+
+# ── Recording upload, access & streaming (GridFS) ────────────────
 
 @router.post("/{live_session_id}/recording/upload")
 async def upload_live_session_recording(
     live_session_id: str,
     file: UploadFile = File(...),
+    duration_seconds: Optional[str] = Form(None),
+    share_with_student: Optional[str] = Form(None),
     user: User = Depends(get_current_user),
 ):
     ls = await _require_participant(live_session_id, user)
@@ -490,19 +773,348 @@ async def upload_live_session_recording(
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
 
+    content_type = file.content_type or "video/webm"
+    lowered_ct = content_type.lower()
+    ext = ".mp4" if "mp4" in lowered_ct else ".ogg" if "ogg" in lowered_ct else ".webm"
+    logger.info(
+        "Session %s: recording upload received (%d bytes, content_type=%s, filename=%s)",
+        ls.id, len(content), content_type, file.filename,
+    )
     gridfs = get_gridfs_bucket()
     file_id = await gridfs.upload_from_stream(
-        f"recording_{ls.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.webm",
+        f"recording_{ls.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}{ext}",
         content,
-        metadata={"contentType": file.content_type or "video/webm"},
+        metadata={"contentType": content_type},
     )
+    logger.info("Session %s: recording written to GridFS (file_id=%s)", ls.id, file_id)
+
+    parsed_dur = _parse_optional_int(duration_seconds)
+    parsed_shared = _parse_optional_bool(share_with_student)
 
     ls.recording_file_id = str(file_id)
     ls.recording_status = "idle"
+    if parsed_dur is not None:
+        ls.recording_duration_seconds = parsed_dur
+    if parsed_shared is not None:
+        ls.recording_shared_with_student = parsed_shared
+    _append_event(
+        ls,
+        "recording_saved",
+        user_id=user.id,
+        file_id=str(file_id),
+        duration_seconds=parsed_dur,
+    )
+    ls.updated_at = datetime.utcnow()
+    await ls.save()
+    logger.info(
+        "Session %s: recording_file_id set to %s (duration=%ss, shared=%s)",
+        ls.id, ls.recording_file_id, ls.recording_duration_seconds,
+        ls.recording_shared_with_student,
+    )
+
+    room_id = ls.room_id or str(ls.id)
+    await classroom_manager.broadcast(room_id, {
+        "type": "recording_status",
+        "recording_status": "idle",
+        "has_recording": True,
+        "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_shared_with_student": ls.recording_shared_with_student,
+    })
+
+    return await _live_session_dict(ls, user)
+
+
+@router.put("/{live_session_id}/recording/access")
+async def update_recording_access(
+    live_session_id: str,
+    body: RecordingAccessBody,
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    if user.id != ls.teacher_id:
+        raise HTTPException(status_code=403, detail="Only the teacher can update recording access")
+
+    ls.recording_shared_with_student = bool(body.shared_with_student)
+    ls.updated_at = datetime.utcnow()
+    await ls.save()
+    return await _live_session_dict(ls, user)
+
+
+@router.get("/{live_session_id}/recording")
+async def stream_live_session_recording(
+    live_session_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+):
+    """Stream the recorded classroom video from GridFS with HTTP Range support."""
+    ls = await _require_participant(live_session_id, user)
+
+    if user.id == ls.student_id and not getattr(ls, "recording_shared_with_student", True):
+        raise HTTPException(status_code=403, detail="Recording access has not been shared with the learner")
+
+    if not ls.recording_file_id:
+        raise HTTPException(status_code=404, detail="No recording available for this session")
+
+    stream = await _open_gridfs_stream(ls.recording_file_id)
+    meta = getattr(stream, "metadata", None)
+    content_type = None
+    if isinstance(meta, dict):
+        content_type = meta.get("contentType") or meta.get("content_type")
+    if not content_type:
+        content_type = getattr(stream, "content_type", None) or "video/webm"
+
+    total_length = getattr(stream, "length", None)
+    range_header = request.headers.get("range")
+
+    async def _close_stream():
+        close = getattr(stream, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+
+    if range_header and isinstance(total_length, int) and total_length > 0:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if not m or (not m.group(1) and not m.group(2)):
+            await _close_stream()
+            raise HTTPException(
+                status_code=416,
+                detail="Invalid byte range",
+                headers={"Content-Range": f"bytes */{total_length}"},
+            )
+        start_str, end_str = m.group(1), m.group(2)
+        if start_str:
+            start = int(start_str)
+            end = int(end_str) if end_str else total_length - 1
+        else:
+            suffix = int(end_str)
+            start = max(0, total_length - suffix)
+            end = total_length - 1
+        end = min(end, total_length - 1)
+        if start < 0 or start > end or start >= total_length:
+            await _close_stream()
+            raise HTTPException(
+                status_code=416,
+                detail="Requested range not satisfiable",
+                headers={"Content-Range": f"bytes */{total_length}"},
+            )
+
+        seek_fn = getattr(stream, "seek", None)
+        if callable(seek_fn):
+            import inspect
+            res = seek_fn(start)
+            if inspect.isawaitable(res):
+                await res
+        else:
+            skipped = 0
+            while skipped < start:
+                chunk = await stream.read(min(256 * 1024, start - skipped))
+                if not chunk:
+                    break
+                skipped += len(chunk)
+
+        remaining = end - start + 1
+
+        async def _iter_range():
+            left = remaining
+            try:
+                while left > 0:
+                    chunk = await stream.read(min(256 * 1024, left))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    yield chunk
+            finally:
+                await _close_stream()
+
+        return StreamingResponse(
+            _iter_range(),
+            status_code=206,
+            media_type=content_type,
+            headers={
+                "Content-Range": f"bytes {start}-{end}/{total_length}",
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(remaining),
+                "Content-Disposition": f'inline; filename="SkillSphere_Recording_{ls.id}.webm"',
+            },
+        )
+
+    async def _iter_full():
+        try:
+            while True:
+                chunk = await stream.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            await _close_stream()
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Disposition": f'inline; filename="SkillSphere_Recording_{ls.id}.webm"',
+    }
+    if isinstance(total_length, int) and total_length > 0:
+        headers["Content-Length"] = str(total_length)
+
+    return StreamingResponse(_iter_full(), media_type=content_type, headers=headers)
+
+
+# ── Screen-Share Snapshots ───────────────────────────────────────
+
+@router.post("/{live_session_id}/snapshots")
+async def upload_screen_snapshot(
+    live_session_id: str,
+    file: UploadFile = File(...),
+    label: Optional[str] = Form(None),
+    source: str = Form("manual"),
+    snapshot_type: Optional[str] = Form(None, alias="type"),
+    offset_seconds: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    if user.id != ls.teacher_id:
+        raise HTTPException(status_code=403, detail="Only the teacher can capture classroom snapshots")
+
+    clean_type = "whiteboard" if str(snapshot_type or "").strip().lower() == "whiteboard" else "screen"
+    parsed_offset = _parse_optional_int(offset_seconds)
+    if parsed_offset is None:
+        parsed_offset = _offset_seconds(ls)
+
+    if not file:
+        raise HTTPException(status_code=400, detail="No snapshot image provided")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Empty snapshot file")
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Snapshot image exceeds 5 MB limit")
+
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            rgb.thumbnail((1440, 1440))
+            width, height = rgb.size
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=85)
+            jpeg_bytes = buf.getvalue()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid snapshot image file") from exc
+
+    snap_id = uuid.uuid4().hex[:16]
+    captured_at = datetime.utcnow().isoformat() + "Z"
+    clean_source = "manual" if str(source).lower() == "manual" else "auto"
+    default_label = (
+        f"Whiteboard Snapshot #{len(ls.screen_snapshots or []) + 1}"
+        if clean_type == "whiteboard"
+        else f"Shared Screen Snapshot #{len(ls.screen_snapshots or []) + 1}"
+    )
+    clean_label = (label or "").strip()[:120] or default_label
+
+    gridfs = get_gridfs_bucket()
+    file_id = await gridfs.upload_from_stream(
+        f"snapshot_{clean_type}_{ls.id}_{snap_id}.jpg",
+        jpeg_bytes,
+        metadata={"contentType": "image/jpeg"},
+    )
+    logger.info(
+        "Session %s: stored %s snapshot %s (file_id=%s, offset=%ss, %d bytes)",
+        ls.id, clean_type, snap_id, file_id, parsed_offset, len(jpeg_bytes),
+    )
+
+    snap_entry = {
+        "id": snap_id,
+        "file_id": str(file_id),
+        "type": clean_type,
+        "offset_seconds": parsed_offset,
+        "captured_at": captured_at,
+        "captured_by": str(user.id),
+        "label": clean_label,
+        "source": clean_source,
+        "content_type": "image/jpeg",
+        "width": width,
+        "height": height,
+    }
+
+    snapshots = list(getattr(ls, "screen_snapshots", None) or [])
+    snapshots.append(snap_entry)
+    if len(snapshots) > 60:
+        # Preserve manual captures first when trimming excessive auto snapshots
+        manual = [s for s in snapshots if s.get("source") == "manual"]
+        auto = [s for s in snapshots if s.get("source") != "manual"]
+        keep_auto = max(0, 60 - len(manual))
+        snapshots = (auto[-keep_auto:] if keep_auto else []) + manual[-60:]
+        snapshots.sort(key=lambda s: s.get("captured_at") or "")
+
+    ls.screen_snapshots = snapshots
+    if clean_type == "screen":
+        ls.screen_share_used = True
     ls.updated_at = datetime.utcnow()
     await ls.save()
 
-    return await _live_session_dict(ls, user)
+    response_snap = {
+        "id": snap_id,
+        "file_id": str(file_id),
+        "type": clean_type,
+        "offset_seconds": parsed_offset,
+        "label": clean_label,
+        "source": clean_source,
+        "captured_at": captured_at,
+        "width": width,
+        "height": height,
+        "image_url": f"/api/live-sessions/{ls.id}/snapshots/{snap_id}",
+    }
+
+    room_id = ls.room_id or str(ls.id)
+    await classroom_manager.broadcast(room_id, {
+        "type": "snapshot_captured",
+        "snapshot": response_snap,
+        "snapshot_count": len(ls.screen_snapshots),
+    })
+
+    return {"snapshot": response_snap, "snapshot_count": len(ls.screen_snapshots)}
+
+
+@router.get("/{live_session_id}/snapshots")
+async def list_screen_snapshots(
+    live_session_id: str,
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    data = await _live_session_dict(ls, user)
+    return {
+        "screen_share_used": data["screen_share_used"],
+        "snapshot_count": data["snapshot_count"],
+        "snapshots": data["screen_snapshots"],
+    }
+
+
+@router.get("/{live_session_id}/snapshots/{snapshot_id}")
+async def get_screen_snapshot_image(
+    live_session_id: str,
+    snapshot_id: str,
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    snapshots = getattr(ls, "screen_snapshots", None) or []
+    match = next(
+        (s for s in snapshots if str(s.get("id")) == snapshot_id or str(s.get("file_id")) == snapshot_id),
+        None,
+    )
+    if not match or not match.get("file_id"):
+        raise HTTPException(status_code=404, detail="Snapshot not found")
+
+    raw_bytes, content_type = await _read_gridfs_bytes(str(match["file_id"]))
+    if not raw_bytes:
+        raise HTTPException(status_code=404, detail="Snapshot image is empty")
+
+    return Response(
+        content=raw_bytes,
+        media_type=content_type or match.get("content_type") or "image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 # ── AI Session Notes ─────────────────────────────────────────────
@@ -511,6 +1123,7 @@ async def upload_live_session_recording(
 async def get_session_notes(
     live_session_id: str,
     user: User = Depends(get_current_user),
+    tz_offset_minutes: int = Query(0),
 ):
     ls = await _require_participant(live_session_id, user)
     if not ls.ai_notes:
@@ -518,8 +1131,93 @@ async def get_session_notes(
     try:
         notes = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
     except json.JSONDecodeError:
-        notes = {"summary": ls.ai_notes}
-    return {"notes": notes, "skill": ls.skill}
+        notes = {"description": str(ls.ai_notes)}
+    if not isinstance(notes, dict):
+        notes = {"description": str(notes)}
+
+    from app.services.session_notes import basic_session_notes, enrich_session_notes
+
+    base = await basic_session_notes(ls, tz_offset_minutes)
+    merged = {**base, **{k: v for k, v in notes.items() if k not in ("date", "time")}}
+    enriched = await enrich_session_notes(
+        ls, merged, tz_offset_minutes, viewer_is_teacher=(user.id == ls.teacher_id)
+    )
+    return {"notes": enriched, "skill": ls.skill}
+
+
+async def _run_local_notes_pipeline(ls: LiveSession, tz_offset_minutes: int = 0) -> dict:
+    """Run the fully-local notes pipeline for a live session.
+
+    AUDIO -> Whisper (timed segments), SCREEN/WHITEBOARD -> OCR, CHAT -> the
+    session transcript, SUMMARIZE -> Ollama map-reduce. Every stage degrades
+    gracefully: a missing recording, unavailable Whisper/Ollama, or a missing
+    OCR engine still yields notes built from whatever material is available.
+    """
+    from app.core.config import settings
+    from app.services import local_notes
+    from app.services.session_notes import basic_session_notes
+
+    notes = await basic_session_notes(ls, tz_offset_minutes)
+
+    plan = (getattr(ls, "description", None) or "").strip()
+    if plan:
+        notes["session_agenda"] = plan
+
+    chat = [t for t in (getattr(ls, "transcript", None) or []) if isinstance(t, dict)]
+
+    # ── AUDIO -> timed Whisper transcript ──
+    transcript_segments: list[dict] = []
+    if getattr(ls, "recording_file_id", None):
+        video_path = audio_path = None
+        try:
+            logger.info("Session %s: notes stage transcribe (Whisper)", ls.id)
+            video_path = await video_processing.download_recording_to_temp(str(ls.id))
+            audio_path = await video_processing.extract_audio_from_video(video_path)
+            result = await video_processing.transcribe_audio_segments(audio_path)
+            transcript_segments = result.get("segments") or []
+            logger.info("Session %s: transcript segments=%d", ls.id, len(transcript_segments))
+        except Exception as exc:
+            logger.warning(
+                "Session %s: transcription unavailable (%s); continuing without audio",
+                ls.id,
+                exc,
+            )
+        finally:
+            await video_processing.cleanup_temp_file(audio_path)
+            await video_processing.cleanup_temp_file(video_path)
+
+    # ── SCREEN / WHITEBOARD -> OCR ──
+    snapshot_images = await _load_session_snapshot_images(ls, tz_offset_minutes)
+    ocr: dict = {"screen_items": [], "whiteboard_text": "", "whiteboard_used": False, "images": []}
+    if snapshot_images:
+        try:
+            logger.info("Session %s: notes stage OCR (%d snapshots)", ls.id, len(snapshot_images))
+            ocr = await local_notes.extract_snapshot_text(snapshot_images)
+        except Exception as exc:
+            logger.warning("Session %s: OCR failed (%s); continuing without screen text", ls.id, exc)
+
+    # ── SUMMARIZE -> Ollama map-reduce ──
+    logger.info(
+        "Session %s: notes stage summarize (model=%s)",
+        ls.id,
+        getattr(settings, "ollama_notes_model", "?"),
+    )
+    generated = await local_notes.summarize_session(
+        skill=ls.skill,
+        title=(getattr(ls, "title", None) or ""),
+        plan=plan,
+        transcript_segments=transcript_segments,
+        screen_items=ocr.get("screen_items") or [],
+        whiteboard_text=ocr.get("whiteboard_text") or "",
+        whiteboard_used=bool(ocr.get("whiteboard_used")),
+        chat=chat,
+    )
+
+    notes.update(generated)
+    notes["transcript_available"] = bool(transcript_segments)
+    notes["generated_by"] = "local"
+    notes["model"] = getattr(settings, "ollama_notes_model", "") or ""
+    return notes
 
 
 @router.post("/{live_session_id}/notes/generate")
@@ -527,35 +1225,45 @@ async def generate_session_notes(
     live_session_id: str,
     user: User = Depends(get_current_user),
     tz_offset_minutes: int = Query(0),
+    force: bool = Query(False),
 ):
     ls = await _require_participant(live_session_id, user)
+    from app.services.session_notes import basic_session_notes, enrich_session_notes
 
-    if ls.ai_notes:
+    viewer_is_teacher = user.id == ls.teacher_id
+
+    if ls.ai_notes and not force:
         try:
             existing = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
-            return {"notes": existing, "skill": ls.skill, "cached": True}
+            if isinstance(existing, dict):
+                base = await basic_session_notes(ls, tz_offset_minutes)
+                merged = {**base, **{k: v for k, v in existing.items() if k not in ("date", "time")}}
+                enriched = await enrich_session_notes(
+                    ls, merged, tz_offset_minutes, viewer_is_teacher=viewer_is_teacher
+                )
+                return {"notes": enriched, "skill": ls.skill, "cached": True}
         except json.JSONDecodeError:
             pass
 
-    from app.services.session_notes import generate_session_notes as _generate
-
     try:
-        notes = await _generate(ls, tz_offset_minutes)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        notes = await _run_local_notes_pipeline(ls, tz_offset_minutes)
     except HTTPException:
         raise
     except Exception as e:
+        logger.exception("Session %s: local notes pipeline failed", live_session_id)
         raise HTTPException(status_code=500, detail=f"Note generation failed: {str(e)}")
 
     if not notes:
-        raise HTTPException(status_code=503, detail="AI features are currently unavailable — Gemini API key is not configured")
+        raise HTTPException(status_code=500, detail="Could not generate session notes")
 
     ls.ai_notes = json.dumps(notes)
     ls.updated_at = datetime.utcnow()
     await ls.save()
 
-    return {"notes": notes, "skill": ls.skill, "cached": False}
+    enriched = await enrich_session_notes(
+        ls, notes, tz_offset_minutes, viewer_is_teacher=viewer_is_teacher
+    )
+    return {"notes": enriched, "skill": ls.skill, "cached": False}
 
 
 @router.get("/{live_session_id}/notes/pdf")
@@ -566,14 +1274,12 @@ async def download_notes_pdf(
 ):
     ls = await _require_participant(live_session_id, user)
 
-    # A PDF is always produced for a session. The base block (skill title,
-    # teacher, student, date, duration) is built directly from the session
-    # record, and richer AI-generated notes are layered on top ONLY if they
-    # were actually saved. Missing or corrupted ai_notes never blocks the
-    # download. Date/time are always recomputed from the (UTC) scheduled time
-    # in the downloader's local timezone so the PDF matches the Live Sessions
-    # page; the saved date/time strings are never allowed to override them.
-    from app.services.session_notes import basic_session_notes, generate_notes_pdf, real_session_summary
+    from app.services.session_notes import (
+        basic_session_notes,
+        enrich_session_notes,
+        generate_notes_pdf,
+        real_session_summary,
+    )
 
     notes = await basic_session_notes(ls, tz_offset_minutes)
 
@@ -587,22 +1293,49 @@ async def download_notes_pdf(
         except Exception:
             logger.exception("Session %s: ai_notes corrupted, falling back to basic notes", live_session_id)
     else:
-        # No saved notes: describe the session from whatever was actually
-        # logged (attendance, chat, whiteboard) — never a templated fill-in.
         summary = await real_session_summary(ls)
         if summary:
             notes["description"] = summary
 
+    notes = await enrich_session_notes(
+        ls, notes, tz_offset_minutes, viewer_is_teacher=(user.id == ls.teacher_id)
+    )
+
+    from app.services.local_notes import select_gallery_images
+
+    snapshot_images = await _load_session_snapshot_images(ls, tz_offset_minutes)
+    gallery_images = select_gallery_images(snapshot_images, [])
+
     try:
-        pdf_bytes = generate_notes_pdf(notes, ls.skill)
+        pdf_bytes = generate_notes_pdf(notes, ls.skill, snapshot_images=gallery_images)
     except Exception:
-        logger.exception("Session %s (skill=%s): PDF generation failed", live_session_id, ls.skill)
+        logger.exception(
+            "Session %s (skill=%r, snapshots=%d): PDF generation failed",
+            live_session_id,
+            ls.skill,
+            len(snapshot_images),
+        )
         raise HTTPException(status_code=500, detail="PDF generation failed")
 
-    logger.info("Session %s: notes PDF generated (%d bytes)", live_session_id, len(pdf_bytes))
+    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-") or len(pdf_bytes) < 100:
+        logger.error(
+            "Session %s (skill=%r): PDF generator returned invalid/empty output (%d bytes)",
+            live_session_id,
+            ls.skill,
+            len(pdf_bytes or b""),
+        )
+        raise HTTPException(status_code=500, detail="PDF generation produced invalid output")
 
-    safe_skill = "".join(c if c.isalnum() or c in " -_" else "" for c in ls.skill).strip()
-    filename = f"{safe_skill}_session_notes.pdf" if safe_skill else "session_notes.pdf"
+    logger.info(
+        "Session %s: notes PDF generated (%d bytes, %d snapshots)",
+        live_session_id,
+        len(pdf_bytes),
+        len(snapshot_images),
+    )
+
+    safe_skill = "_".join("".join(c if c.isalnum() or c in " -_" else "" for c in (ls.skill or "")).split())
+    safe_skill = safe_skill[:60].strip("_")
+    filename = f"SkillSphere_{safe_skill}_Session_Notes.pdf" if safe_skill else "SkillSphere_Session_Notes.pdf"
 
     return Response(
         content=pdf_bytes,
@@ -687,8 +1420,29 @@ async def download_video_notes_pdf(
         except video_processing.VideoNotesError:
             raise HTTPException(status_code=503, detail="AI note generation is unavailable")
 
+        from app.services.session_notes import basic_session_notes, enrich_session_notes
+
+        pdf_notes = dict(notes)
         try:
-            pdf_path = await video_processing.create_video_notes_pdf(notes)
+            base_meta = await basic_session_notes(ls, 0)
+            enriched_meta = await enrich_session_notes(
+                ls, base_meta, 0, viewer_is_teacher=(user.id == ls.teacher_id)
+            )
+            snapshot_images = await _load_session_snapshot_images(ls, 0)
+            pdf_notes["session_overview"] = base_meta
+            pdf_notes["screen_sharing"] = enriched_meta.get("screen_sharing")
+            pdf_notes["recording_info"] = enriched_meta.get("recording_info")
+            if snapshot_images:
+                pdf_notes["snapshot_images"] = snapshot_images
+        except Exception as exc:
+            logger.warning(
+                "Session %s: could not attach rich metadata to video notes PDF: %s",
+                live_session_id,
+                exc,
+            )
+
+        try:
+            pdf_path = await video_processing.create_video_notes_pdf(pdf_notes)
         except video_processing.VideoNotesPDFError:
             raise HTTPException(status_code=500, detail="Failed to generate the notes PDF")
 
@@ -721,33 +1475,129 @@ async def download_video_notes_pdf(
 class ClassroomManager:
     def __init__(self):
         self.rooms: dict[str, dict[str, WebSocket]] = {}
+        self.screen_shares: dict[str, dict[str, dict]] = {}
+        self.camera_streams: dict[str, dict[str, str]] = {}
 
     async def join(self, room_id: str, user_id: str, ws: WebSocket):
         await ws.accept()
-        self.rooms.setdefault(room_id, {})[user_id] = ws
+        room = self.rooms.setdefault(room_id, {})
+        previous = room.get(user_id)
+        room[user_id] = ws
+        logger.info(
+            "classroom ws accepted room=%s user=%s peer_count=%d",
+            room_id,
+            user_id,
+            len(room),
+        )
+        if previous is not None and previous is not ws:
+            logger.warning(
+                "classroom ws duplicate connection room=%s user=%s: replacing active socket; "
+                "the previous socket will now fail signaling sends",
+                room_id,
+                user_id,
+            )
 
-    def leave(self, room_id: str, user_id: str):
-        if room_id in self.rooms:
-            self.rooms[room_id].pop(user_id, None)
-            if not self.rooms[room_id]:
-                del self.rooms[room_id]
+    def leave(self, room_id: str, user_id: str, ws: Optional[WebSocket] = None) -> tuple[bool, bool]:
+        """Remove ``user_id`` if ``ws`` is the active connection (or ``ws`` is None).
+
+        Returns ``(actually_left, was_sharing_screen)`` so reconnecting with a
+        new socket before the old one finishes closing never removes the active
+        connection or emits a spurious peer_left event.
+        """
+        room = self.rooms.get(room_id)
+        if not room:
+            return False, False
+        if ws is not None and room.get(user_id) is not ws:
+            return False, False
+
+        room.pop(user_id, None)
+        if not room:
+            del self.rooms[room_id]
+
+        was_sharing = False
+        if room_id in self.screen_shares:
+            prev = self.screen_shares[room_id].pop(user_id, None)
+            was_sharing = bool(prev and prev.get("active"))
+            if not self.screen_shares[room_id]:
+                del self.screen_shares[room_id]
+
+        if room_id in self.camera_streams:
+            self.camera_streams[room_id].pop(user_id, None)
+            if not self.camera_streams[room_id]:
+                del self.camera_streams[room_id]
+
+        return True, was_sharing
+
+    def set_screen_share(
+        self,
+        room_id: str,
+        user_id: str,
+        active: bool,
+        stream_id: Optional[str] = None,
+        track_id: Optional[str] = None,
+    ):
+        if active:
+            self.screen_shares.setdefault(room_id, {})[user_id] = {
+                "from": user_id,
+                "active": True,
+                "stream_id": stream_id,
+                "track_id": track_id,
+            }
+        else:
+            if room_id in self.screen_shares:
+                self.screen_shares[room_id].pop(user_id, None)
+                if not self.screen_shares[room_id]:
+                    del self.screen_shares[room_id]
+
+    def get_active_screen_shares(self, room_id: str) -> list[dict]:
+        return [
+            dict(info)
+            for info in self.screen_shares.get(room_id, {}).values()
+            if info.get("active")
+        ]
+
+    def set_camera_stream(self, room_id: str, user_id: str, stream_id: Optional[str]):
+        if stream_id:
+            self.camera_streams.setdefault(room_id, {})[user_id] = stream_id
+
+    def get_camera_streams(self, room_id: str) -> dict[str, str]:
+        return dict(self.camera_streams.get(room_id, {}))
 
     async def broadcast(self, room_id: str, data: dict, exclude: str = None):
         room = self.rooms.get(room_id, {})
-        for uid, ws in room.items():
+        for uid, ws in list(room.items()):
             if uid != exclude:
                 try:
                     await ws.send_json(data)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.warning(
+                        "classroom broadcast failed room=%s to=%s type=%s: %s",
+                        room_id,
+                        uid,
+                        data.get("type"),
+                        exc,
+                    )
 
     async def send_to(self, room_id: str, user_id: str, data: dict):
         ws = self.rooms.get(room_id, {}).get(user_id)
-        if ws:
-            try:
-                await ws.send_json(data)
-            except Exception:
-                pass
+        if not ws:
+            logger.warning(
+                "classroom send_to dropped room=%s to=%s type=%s: peer is not connected",
+                room_id,
+                user_id,
+                data.get("type"),
+            )
+            return
+        try:
+            await ws.send_json(data)
+        except Exception as exc:
+            logger.warning(
+                "classroom send_to failed room=%s to=%s type=%s: %s",
+                room_id,
+                user_id,
+                data.get("type"),
+                exc,
+            )
 
     def peer_count(self, room_id: str) -> int:
         return len(self.rooms.get(room_id, {}))
@@ -770,7 +1620,16 @@ async def _close_classroom_room(room_id: str, message: str, exclude: str = None)
     """
     room = classroom_manager.rooms.get(room_id)
     if not room:
+        classroom_manager.screen_shares.pop(room_id, None)
+        classroom_manager.camera_streams.pop(room_id, None)
         return
+    logger.info(
+        "classroom closing room=%s peers=%d reason=%r exclude=%s",
+        room_id,
+        len(room),
+        message,
+        exclude,
+    )
     for uid, ws in list(room.items()):
         if uid == exclude:
             continue
@@ -780,12 +1639,25 @@ async def _close_classroom_room(room_id: str, message: str, exclude: str = None)
         except Exception:
             pass
     classroom_manager.rooms.pop(room_id, None)
+    classroom_manager.screen_shares.pop(room_id, None)
+    classroom_manager.camera_streams.pop(room_id, None)
+
+
+def _ice_summary(candidate) -> str:
+    """Compact, non-sensitive summary of an ICE candidate for signal logs."""
+    if not isinstance(candidate, dict):
+        return "-"
+    raw = candidate.get("candidate") or ""
+    parts = raw.split()
+    ctype = parts[parts.index("typ") + 1] if "typ" in parts and parts.index("typ") + 1 < len(parts) else "-"
+    return f"mid={candidate.get('sdpMid')} mline={candidate.get('sdpMLineIndex')} type={ctype}"
 
 
 @router.websocket("/ws/{live_session_id}/classroom")
 async def classroom_ws(websocket: WebSocket, live_session_id: str):
     token = websocket.query_params.get("token")
     if not token:
+        logger.warning("classroom ws rejected session=%s reason=missing_token", live_session_id)
         await websocket.close(code=4001, reason="Missing token")
         return
 
@@ -796,24 +1668,38 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
         user_id = payload.get("sub")
     except JWTError:
+        logger.warning("classroom ws rejected session=%s reason=invalid_token", live_session_id)
         await websocket.close(code=4001, reason="Invalid token")
         return
 
     if not user_id:
+        logger.warning("classroom ws rejected session=%s reason=missing_sub", live_session_id)
         await websocket.close(code=4001, reason="Invalid token")
         return
 
     user = await User.get(user_id)
     if not user:
+        logger.warning("classroom ws rejected session=%s user=%s reason=user_not_found", live_session_id, user_id)
         await websocket.close(code=4001, reason="User not found")
         return
 
     ls = await LiveSession.get(live_session_id)
     if not ls or user.id not in (ls.teacher_id, ls.student_id):
+        logger.warning(
+            "classroom ws rejected session=%s user=%s reason=not_authorized",
+            live_session_id,
+            user_id,
+        )
         await websocket.close(code=4003, reason="Not authorized")
         return
 
     if ls.status in ("completed", "cancelled", "expired"):
+        logger.info(
+            "classroom ws rejected session=%s user=%s reason=ended status=%s",
+            live_session_id,
+            user_id,
+            ls.status,
+        )
         await websocket.close(code=4004, reason="This session has already ended")
         return
 
@@ -824,10 +1710,22 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
 
     is_teacher = user.id == ls.teacher_id
 
+    logger.info(
+        "classroom ws connect session=%s room=%s user=%s role=%s status=%s client=%s",
+        live_session_id,
+        room_id,
+        user_id,
+        "teacher" if is_teacher else "student",
+        ls.status,
+        websocket.client,
+    )
+
     await classroom_manager.join(room_id, user_id, websocket)
 
     # ── record attendance join ──
     now = datetime.utcnow()
+    if not getattr(ls, "class_started_at", None):
+        ls.class_started_at = now
     already_joined = any(str(a.get("user_id")) == str(user_id) for a in ls.attendance)
     if not already_joined:
         ls.attendance.append({
@@ -836,6 +1734,7 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
             "leave_time": None,
             "duration_seconds": 0,
         })
+        _append_event(ls, "join", user_id=user_id, name=user.name, when=now)
         await ls.save()
 
     try:
@@ -847,6 +1746,12 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
             "peer_count": classroom_manager.peer_count(room_id),
             "peers": classroom_manager.peers(room_id),
             "recording_status": ls.recording_status,
+            "class_started_at": _ensure_utc_naive(ls.class_started_at).isoformat() + "Z" if ls.class_started_at else None,
+            "recording_duration_seconds": getattr(ls, "recording_duration_seconds", None),
+            "recording_shared_with_student": bool(getattr(ls, "recording_shared_with_student", True)),
+            "screen_shares": classroom_manager.get_active_screen_shares(room_id),
+            "camera_streams": classroom_manager.get_camera_streams(room_id),
+            "snapshot_count": len(getattr(ls, "screen_snapshots", None) or []),
         })
 
         await classroom_manager.broadcast(room_id, {
@@ -869,13 +1774,57 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
             # ── WebRTC signaling ──
             if msg_type in ("offer", "answer", "ice-candidate"):
                 target = data.get("to")
+                if msg_type == "ice-candidate":
+                    logger.info(
+                        "classroom signal type=ice-candidate room=%s from=%s to=%s %s",
+                        room_id,
+                        user_id,
+                        target,
+                        _ice_summary(data.get("candidate")),
+                    )
+                else:
+                    sdp = data.get("sdp") or {}
+                    logger.info(
+                        "classroom signal type=%s room=%s from=%s to=%s sdp_type=%s camera_stream=%s screen_stream=%s screen_track=%s",
+                        msg_type,
+                        room_id,
+                        user_id,
+                        target,
+                        sdp.get("type") if isinstance(sdp, dict) else None,
+                        data.get("camera_stream_id"),
+                        data.get("screen_stream_id"),
+                        data.get("screen_track_id"),
+                    )
                 if target:
+                    if data.get("camera_stream_id"):
+                        classroom_manager.set_camera_stream(room_id, user_id, data.get("camera_stream_id"))
                     await classroom_manager.send_to(room_id, target, {
                         "type": msg_type,
                         "from": user_id,
                         "sdp": data.get("sdp"),
                         "candidate": data.get("candidate"),
+                        "camera_stream_id": data.get("camera_stream_id"),
+                        "screen_stream_id": data.get("screen_stream_id"),
+                        "screen_track_id": data.get("screen_track_id"),
                     })
+                else:
+                    logger.warning(
+                        "classroom signal dropped type=%s room=%s from=%s reason=missing_target",
+                        msg_type,
+                        room_id,
+                        user_id,
+                    )
+
+            elif msg_type == "camera_info":
+                stream_id = data.get("stream_id")
+                classroom_manager.set_camera_stream(room_id, user_id, stream_id)
+                await classroom_manager.broadcast(room_id, {
+                    "type": "camera_info",
+                    "from": user_id,
+                    "stream_id": stream_id,
+                    "audio_enabled": data.get("audio_enabled"),
+                    "video_enabled": data.get("video_enabled"),
+                }, exclude=user_id)
 
             # ── whiteboard events ──
             elif msg_type in ("wb_draw", "wb_erase", "wb_clear", "wb_undo", "wb_text"):
@@ -885,6 +1834,8 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                     "data": data.get("data"),
                 }, exclude=user_id)
 
+                if ls.whiteboard_actions == 0:
+                    _append_event(ls, "whiteboard_used", user_id=user_id, name=user.name)
                 ls.whiteboard_actions += 1
 
                 # persist whiteboard data
@@ -926,12 +1877,62 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                 await ls.save()
 
             # ── screen share state ──
-            elif msg_type == "screen_share":
+            elif msg_type in ("screen_share", "screen_share_started", "screen_share_stopped"):
+                active = (
+                    True
+                    if msg_type == "screen_share_started"
+                    else False
+                    if msg_type == "screen_share_stopped"
+                    else bool(data.get("active", True))
+                )
+                stream_id = data.get("stream_id") or data.get("streamId")
+                track_id = data.get("track_id") or data.get("trackId")
+                logger.info(
+                    "classroom screen_share room=%s user=%s msg=%s active=%s stream_id=%s track_id=%s",
+                    room_id,
+                    user_id,
+                    msg_type,
+                    active,
+                    stream_id,
+                    track_id,
+                )
+                classroom_manager.set_screen_share(
+                    room_id, user_id, active=active, stream_id=stream_id, track_id=track_id
+                )
+                if active:
+                    if not getattr(ls, "screen_share_used", False):
+                        ls.screen_share_used = True
+                    _append_event(ls, "screen_share_started", user_id=user_id, name=user.name)
+                else:
+                    _append_event(ls, "screen_share_stopped", user_id=user_id, name=user.name)
+                ls.updated_at = datetime.utcnow()
+                await ls.save()
+
                 await classroom_manager.broadcast(room_id, {
-                    "type": "screen_share",
+                    "type": msg_type,
                     "from": user_id,
-                    "active": bool(data.get("active", True)),
+                    "active": active,
+                    "streamId": stream_id,
+                    "stream_id": stream_id,
+                    "track_id": track_id,
                 }, exclude=user_id)
+
+            # ── recording status (teacher only) ──
+            elif msg_type == "recording_status":
+                if is_teacher:
+                    rec_status = "recording" if data.get("recording_status") == "recording" else "idle"
+                    ls.recording_status = rec_status
+                    dur = data.get("duration_seconds")
+                    if isinstance(dur, (int, float)) and dur >= 0:
+                        ls.recording_duration_seconds = int(dur)
+                    ls.updated_at = datetime.utcnow()
+                    await ls.save()
+                    await classroom_manager.broadcast(room_id, {
+                        "type": "recording_status",
+                        "from": user_id,
+                        "recording_status": rec_status,
+                        "duration_seconds": ls.recording_duration_seconds,
+                    })
 
             # ── raise hand ──
             elif msg_type == "raise_hand":
@@ -947,6 +1948,9 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                 if is_teacher and ls.status not in ("completed", "cancelled", "expired"):
                     ls.status = "live"
                     ls.recording_status = "recording"
+                    if not ls.class_started_at:
+                        ls.class_started_at = datetime.utcnow()
+                    _append_event(ls, "class_started", user_id=user_id)
                     ls.updated_at = datetime.utcnow()
                     await ls.save()
                     await classroom_manager.broadcast(room_id, {
@@ -960,6 +1964,7 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
 
             elif msg_type == "end_class":
                 if is_teacher:
+                    _append_event(ls, "class_ended", user_id=user_id)
                     await _finalize_live_session(ls)
                     await _close_classroom_room(
                         room_id,
@@ -967,22 +1972,51 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                         exclude=user_id,
                     )
 
-    except WebSocketDisconnect:
-        # finalize attendance for this user
-        now = datetime.utcnow()
-        for a in ls.attendance:
-            if str(a.get("user_id")) == str(user_id) and a.get("leave_time") is None:
-                a["leave_time"] = now
-                join = a.get("join_time")
-                if isinstance(join, datetime):
-                    a["duration_seconds"] = int((now - join).total_seconds())
-        await ls.save()
+    except WebSocketDisconnect as exc:
+        actually_left, was_sharing = classroom_manager.leave(room_id, user_id, ws=websocket)
+        logger.info(
+            "classroom ws disconnected room=%s user=%s code=%s reason=%r "
+            "active_connection_removed=%s was_sharing=%s",
+            room_id,
+            user_id,
+            getattr(exc, "code", None),
+            getattr(exc, "reason", None),
+            actually_left,
+            was_sharing,
+        )
+        if actually_left:
+            now = datetime.utcnow()
+            for a in ls.attendance:
+                if str(a.get("user_id")) == str(user_id) and a.get("leave_time") is None:
+                    a["leave_time"] = now
+                    join = a.get("join_time")
+                    if isinstance(join, datetime):
+                        a["duration_seconds"] = int((now - join).total_seconds())
+            _append_event(ls, "leave", user_id=user_id, name=user.name, when=now)
+            await ls.save()
 
-        classroom_manager.leave(room_id, user_id)
-        await classroom_manager.broadcast(room_id, {
-            "type": "peer_left",
-            "peer_id": user_id,
-            "peer_count": classroom_manager.peer_count(room_id),
-        })
-    except Exception:
-        classroom_manager.leave(room_id, user_id)
+            if was_sharing:
+                await classroom_manager.broadcast(room_id, {
+                    "type": "screen_share",
+                    "from": user_id,
+                    "active": False,
+                })
+            await classroom_manager.broadcast(room_id, {
+                "type": "peer_left",
+                "peer_id": user_id,
+                "peer_count": classroom_manager.peer_count(room_id),
+            })
+    except Exception as exc:
+        logger.exception(
+            "classroom ws error room=%s user=%s: %s",
+            room_id,
+            user_id,
+            exc,
+        )
+        actually_left, was_sharing = classroom_manager.leave(room_id, user_id, ws=websocket)
+        if actually_left and was_sharing:
+            await classroom_manager.broadcast(room_id, {
+                "type": "screen_share",
+                "from": user_id,
+                "active": False,
+            })

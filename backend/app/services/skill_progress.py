@@ -4,6 +4,22 @@ from typing import Optional
 from app.models.skill_progress import SkillProgress
 
 
+def unique_skill_names(names) -> list[str]:
+    """Trim, drop blanks, and remove case-insensitive duplicates."""
+    seen = set()
+    result = []
+    for raw in names:
+        name = " ".join((raw or "").strip().split())
+        if not name:
+            continue
+        key = name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(name)
+    return result
+
+
 def _progress_dict(p: SkillProgress) -> dict:
     return {
         "skill_name": p.skill_name,

@@ -2,8 +2,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from typing import Literal
-from beanie.operators import In
+from typing import Literal, Optional
 
 from app.models.user import User
 from app.models.match_request import MatchRequest
@@ -14,26 +13,30 @@ from app.services.matching import get_matches_for_user
 router = APIRouter()
 
 
-async def find_accepted_connection(learner_id, teacher_id, skill: str):
+async def find_accepted_connection(
+    learner_id,
+    teacher_id,
+    skill: str,
+):
     """Single source of truth: do ``learner_id`` and ``teacher_id`` have an
-    accepted match request for ``skill``?
+    active teaching connection for ``skill``?
 
-    This is the same relationship the profile page's "Connected!" status shows
-    (an accepted request where ``from_user_id`` == learner and ``to_user_id`` ==
-    teacher), implemented robustly:
+    Checks:
+    1. ``match_requests`` where ``to_user_id`` == teacher, ``from_user_id`` ==
+       learner, and ``_skills_match(skill, doc["skill"])``. Returns an
+       ``accepted`` record; returns ``None`` immediately if the student
+       explicitly ``cancelled`` this skill (unless a newer accepted record
+       exists).
+    2. Falls back to non-cancelled ``sessions`` (``teacher_id``, ``learner_id``)
+       and ``live_sessions`` (``teacher_id``, ``student_id``) matching ``skill``
+       via ``_skills_match`` — keeping the Hub's "My Students" list and live
+       session scheduling aligned on one source of truth.
 
-    - IDs are matched in BOTH their BSON ObjectId form and their plain hex-string
-      form, because this database has records (seed/test/migrated) whose id
-      fields were persisted as hex strings — those silently miss an ObjectId-only
-      query (see ``live_sessions._find_user_live_sessions``).
-    - The skill is compared tolerantly (case/spelling) via ``_skills_match``, the
-      same matcher the skills page uses, so the teacher's listing spelling need
-      not byte-match the request's stored skill string.
-
-    Returns the raw match_requests document or None.
+    IDs are matched in both BSON ``ObjectId`` and plain hex-string forms.
     """
     from bson import ObjectId
 
+    from app.models.live_session import LiveSession
     from app.routes.skills import _skills_match
 
     def _oid(value):
@@ -42,20 +45,50 @@ async def find_accepted_connection(learner_id, teacher_id, skill: str):
         except Exception:
             return None
 
-    collection = MatchRequest.get_motor_collection()
     learner_oid = _oid(learner_id)
     teacher_oid = _oid(teacher_id)
+    learner_vals = [learner_oid, str(learner_id)] if learner_oid else [str(learner_id)]
+    teacher_vals = [teacher_oid, str(teacher_id)] if teacher_oid else [str(teacher_id)]
 
+    collection = MatchRequest.get_motor_collection()
     docs = [
         doc async for doc in collection.find({
-            "status": "accepted",
-            "to_user_id": {"$in": [teacher_oid, teacher_id]} if teacher_oid else teacher_id,
-            "from_user_id": {"$in": [learner_oid, learner_id]} if learner_oid else learner_id,
+            "to_user_id": {"$in": teacher_vals},
+            "from_user_id": {"$in": learner_vals},
         })
     ]
+    cancelled_match = False
     for doc in docs:
+        status_val = (doc.get("status") or "").strip().lower()
         if _skills_match(skill, doc.get("skill") or ""):
-            return doc
+            if status_val == "accepted":
+                return doc
+            if status_val == "cancelled":
+                cancelled_match = True
+
+    if cancelled_match:
+        return None
+
+    for session_doc in [
+        d async for d in Session.get_motor_collection().find({
+            "teacher_id": {"$in": teacher_vals},
+            "learner_id": {"$in": learner_vals},
+            "status": {"$ne": "cancelled"},
+        })
+    ]:
+        if _skills_match(skill, session_doc.get("skill") or ""):
+            return session_doc
+
+    for ls_doc in [
+        d async for d in LiveSession.get_motor_collection().find({
+            "teacher_id": {"$in": teacher_vals},
+            "student_id": {"$in": learner_vals},
+            "status": {"$ne": "cancelled"},
+        })
+    ]:
+        if _skills_match(skill, ls_doc.get("skill") or ""):
+            return ls_doc
+
     return None
 
 
@@ -133,64 +166,90 @@ async def get_requests(
 ):
     try:
         uid = user.id
+        uid_str = str(uid)
+        id_vals = [uid, uid_str]
+        collection = MatchRequest.get_motor_collection()
+        session_collection = Session.get_motor_collection()
 
         if status == "incoming":
-            requests = await MatchRequest.find(
-                MatchRequest.to_user_id == uid,
-                In(MatchRequest.status, ["pending", "accepted", "rejected"]),
-            ).sort(-MatchRequest.created_at).to_list()
+            raw_docs = [
+                doc async for doc in collection.find({
+                    "to_user_id": {"$in": id_vals},
+                    "status": {"$in": ["pending", "accepted", "rejected"]},
+                }).sort("created_at", -1)
+            ]
         elif status == "outgoing":
-            requests = await MatchRequest.find(
-                MatchRequest.from_user_id == uid,
-                In(MatchRequest.status, ["pending", "accepted", "rejected"]),
-            ).sort(-MatchRequest.created_at).to_list()
+            raw_docs = [
+                doc async for doc in collection.find({
+                    "from_user_id": {"$in": id_vals},
+                    "status": {"$in": ["pending", "accepted", "rejected"]},
+                }).sort("created_at", -1)
+            ]
         else:
-            incoming = await MatchRequest.find(
-                MatchRequest.to_user_id == uid,
-            ).sort(-MatchRequest.created_at).to_list()
-            outgoing = await MatchRequest.find(
-                MatchRequest.from_user_id == uid,
-            ).sort(-MatchRequest.created_at).to_list()
-            requests = incoming + outgoing
+            raw_docs = [
+                doc async for doc in collection.find({
+                    "$or": [
+                        {"to_user_id": {"$in": id_vals}},
+                        {"from_user_id": {"$in": id_vals}},
+                    ]
+                }).sort("created_at", -1)
+            ]
 
+        seen_ids = set()
         results = []
-        for r in requests:
-            # Never surface a self-referencing request (from_user == to_user).
-            # Such records are invalid and were historically created before the
-            # self-request guard existed; showing them makes a user appear as
-            # their own student/teacher/connection.
-            if str(r.from_user_id) == str(r.to_user_id):
+        for doc in raw_docs:
+            req_id = str(doc.get("_id"))
+            if req_id in seen_ids:
                 continue
+            seen_ids.add(req_id)
+
+            from_id = doc.get("from_user_id")
+            to_id = doc.get("to_user_id")
+            # Never surface a self-referencing request (from_user == to_user).
+            if not from_id or not to_id or str(from_id) == str(to_id):
+                continue
+
             try:
-                from_user = await User.get(str(r.from_user_id))
+                from_user = await User.get(str(from_id))
             except Exception:
                 from_user = None
             try:
-                to_user = await User.get(str(r.to_user_id))
+                to_user = await User.get(str(to_id))
             except Exception:
                 to_user = None
 
             session_id = None
-            if r.status == "accepted":
+            if doc.get("status") == "accepted":
                 try:
-                    session = await Session.find_one(Session.match_request_id == r.id)
-                    if session:
-                        session_id = str(session.id)
+                    req_oid = doc.get("_id")
+                    sess_doc = await session_collection.find_one({
+                        "match_request_id": {"$in": [req_oid, req_id]}
+                    })
+                    if sess_doc:
+                        session_id = str(sess_doc["_id"])
                 except Exception:
                     pass
 
+            created_at = doc.get("created_at")
+            if isinstance(created_at, datetime):
+                created_at_str = created_at.isoformat()
+            elif isinstance(created_at, str):
+                created_at_str = created_at
+            else:
+                created_at_str = ""
+
             results.append({
-                "id": str(r.id),
-                "from_user_id": str(r.from_user_id),
+                "id": req_id,
+                "from_user_id": str(from_id),
                 "from_user_name": from_user.name if from_user else "Unknown",
                 "from_user_photo": from_user.profile_photo if from_user else None,
-                "to_user_id": str(r.to_user_id),
+                "to_user_id": str(to_id),
                 "to_user_name": to_user.name if to_user else "Unknown",
                 "to_user_photo": to_user.profile_photo if to_user else None,
-                "skill": r.skill,
-                "status": r.status,
+                "skill": doc.get("skill", ""),
+                "status": doc.get("status", "pending"),
                 "session_id": session_id,
-                "created_at": r.created_at.isoformat() if r.created_at else "",
+                "created_at": created_at_str,
             })
 
         return {"requests": results}

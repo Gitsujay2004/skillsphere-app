@@ -21,6 +21,20 @@ class Settings(BaseSettings):
     # tiny, base, small, medium, large. `base` balances speed and accuracy.
     whisper_model: str = "base"
 
+    # ── Local "Generate Notes" pipeline (no API keys) ──────────────────
+    # Ollama runs the map-reduce summarization. Switch to a stronger model
+    # (e.g. llama3.2:3b) for better quality without touching code.
+    ollama_base_url: str = "http://localhost:11434"
+    ollama_notes_model: str = "llama3.2:1b"
+    ollama_timeout_seconds: int = 240
+
+    # OCR engine for screen-share / whiteboard snapshots:
+    #   auto        -> try easyocr, then pytesseract (whichever is installed)
+    #   easyocr     -> force easyocr (pure pip, no system binary)
+    #   pytesseract -> force pytesseract (needs the Tesseract binary on PATH)
+    ocr_engine: str = "auto"
+    ocr_languages: str = "en"
+
     # OAuth (Google / Facebook) — fill in from the developer consoles.
     # Leave empty to keep the social-login buttons disabled (graceful error).
     google_client_id: str = ""

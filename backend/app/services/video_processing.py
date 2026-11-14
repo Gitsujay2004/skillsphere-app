@@ -381,6 +381,64 @@ async def transcribe_audio(audio_path: str) -> str:
     return text.strip()
 
 
+async def transcribe_audio_segments(audio_path: str) -> dict:
+    """Transcribe a WAV file locally and return text **and** timed segments.
+
+    Returns ``{"text": str, "segments": [{"start": float, "end": float,
+    "text": str}, ...]}``. Each segment keeps its start/end timestamps so the
+    notes pipeline can attribute screen-share OCR lines to a point in time.
+
+    Reuses the same cached Whisper model as :func:`transcribe_audio` and runs
+    the blocking transcription in a worker thread.
+    """
+    if not audio_path:
+        raise AudioFileNotFoundError("Audio path is required.")
+    if not os.path.exists(audio_path) or not os.path.isfile(audio_path):
+        raise AudioFileNotFoundError("Audio file not found.")
+    try:
+        if os.path.getsize(audio_path) == 0:
+            raise EmptyAudioError("Audio file is empty.")
+    except OSError as exc:
+        raise AudioFileNotFoundError("Audio file could not be read.") from exc
+
+    model_name = getattr(settings, "whisper_model", "base") or "base"
+
+    try:
+        model = await asyncio.to_thread(get_whisper_model, model_name)
+    except (WhisperNotAvailableError, TranscriptionError):
+        raise
+    except Exception as exc:
+        raise TranscriptionError("Failed to load Whisper model.") from exc
+
+    try:
+        result = await asyncio.to_thread(_transcribe_with_model, model, audio_path)
+    except Exception as exc:
+        logger.warning("Whisper transcription failed: %s", exc)
+        raise TranscriptionError("Whisper transcription failed.") from exc
+
+    if not isinstance(result, dict):
+        return {"text": "", "segments": []}
+
+    raw_text = result.get("text")
+    text = raw_text.strip() if isinstance(raw_text, str) else ""
+
+    segments: list[dict] = []
+    for seg in result.get("segments") or []:
+        if not isinstance(seg, dict):
+            continue
+        seg_text = seg.get("text")
+        if not isinstance(seg_text, str) or not seg_text.strip():
+            continue
+        try:
+            start = float(seg.get("start") or 0.0)
+            end = float(seg.get("end") or start)
+        except (TypeError, ValueError):
+            start, end = 0.0, 0.0
+        segments.append({"start": start, "end": end, "text": seg_text.strip()})
+
+    return {"text": text, "segments": segments}
+
+
 _VIDEO_NOTES_MAX_CHARS = 12000
 _NOT_MENTIONED = "Not mentioned in transcript"
 
@@ -652,8 +710,8 @@ def _pdf_text(value: Any) -> str:
 
 
 def _build_video_notes_pdf(notes: dict) -> bytes:
-    """Render the structured notes to PDF bytes using the existing fpdf2 dep."""
-    from fpdf import FPDF
+    """Render the structured video notes to PDF bytes using SkillSpherePDF."""
+    from app.services.session_notes import create_skillsphere_pdf_class
 
     title = notes.get("title")
     if not isinstance(title, str) or not title.strip() or title.strip() == _NOT_MENTIONED:
@@ -673,49 +731,63 @@ def _build_video_notes_pdf(notes: dict) -> bytes:
         if items:
             sections.append((heading, items))
 
-    class _VideoNotesPDF(FPDF):
-        def header(self):
-            self.set_fill_color(255, 127, 80)
-            self.rect(0, 0, 210, 30, "F")
-            self.set_font("Helvetica", "B", 18)
-            self.set_text_color(255, 255, 255)
-            self.set_y(6)
-            self.cell(0, 10, "SkillSphere Video Session Notes", align="C")
-            self.ln(12)
-
-        def footer(self):
-            self.set_y(-15)
-            self.set_font("Helvetica", "I", 8)
-            self.set_text_color(150, 150, 150)
-            self.cell(0, 10, f"Page {self.page_no()}/{{nb}}", align="C")
-
-    pdf = _VideoNotesPDF()
-    pdf.alias_nb_pages()
-    pdf.set_auto_page_break(auto=True, margin=20)
+    SkillSpherePDF = create_skillsphere_pdf_class()
+    pdf = SkillSpherePDF(
+        header_title="SkillSphere Video Session Notes",
+        footer_prefix="SkillSphere Video Notes",
+    )
     pdf.add_page()
 
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.set_text_color(51, 51, 51)
-    pdf.multi_cell(0, 9, _pdf_text(title))
-    pdf.ln(4)
+    pdf.set_x(float(pdf.l_margin))
+    pdf.set_font(pdf.font_family_name, "B", 16)
+    pdf.set_text_color(35, 35, 40)
+    pdf.render_wrapped_text(title, line_height=9)
+    pdf.ln(3)
+
+    overview = notes.get("session_overview")
+    if isinstance(overview, dict):
+        pdf.section_heading("Session Overview")
+        for label, key in (
+            ("Teacher:", "teacher"),
+            ("Learner:", "student"),
+            ("Date:", "date"),
+            ("Time:", "time"),
+            ("Duration:", "duration"),
+        ):
+            val = overview.get(key)
+            if val:
+                pdf.detail_row(label, val)
+        pdf.ln(3)
 
     if summary:
-        pdf.set_font("Helvetica", "", 10)
-        pdf.set_text_color(51, 51, 51)
-        pdf.multi_cell(0, 6, _pdf_text(summary))
-        pdf.ln(4)
+        pdf.render_paragraphs(summary, line_height=6)
+        pdf.ln(2)
 
     for heading, items in sections:
-        pdf.set_font("Helvetica", "B", 12)
-        pdf.set_text_color(255, 127, 80)
-        pdf.multi_cell(0, 8, _pdf_text(heading))
-        pdf.ln(1)
-        pdf.set_font("Helvetica", "", 10)
+        pdf.section_heading(heading)
+        pdf.set_font(pdf.font_family_name, "", 10)
         pdf.set_text_color(51, 51, 51)
         for item in items:
-            pdf.multi_cell(0, 6, _pdf_text(f"- {item}"))
+            pdf.render_wrapped_text(f"- {item}", line_height=6)
             pdf.ln(1)
         pdf.ln(2)
+
+    ss_info = notes.get("screen_sharing")
+    snap_images = notes.get("snapshot_images") or []
+    if (isinstance(ss_info, dict) and ss_info.get("summary")) or snap_images:
+        pdf.section_heading("Screen-Sharing Content & Snapshots")
+        if isinstance(ss_info, dict) and ss_info.get("summary"):
+            pdf.render_paragraphs(ss_info["summary"], line_height=6)
+        if snap_images:
+            pdf.render_snapshot_gallery(snap_images)
+
+    rec_info = notes.get("recording_info")
+    if isinstance(rec_info, dict) and rec_info.get("available"):
+        pdf.section_heading("Recording Information")
+        if rec_info.get("duration_display"):
+            pdf.detail_row("Duration:", rec_info["duration_display"])
+        if rec_info.get("viewer_route"):
+            pdf.detail_row("Classroom View:", f"SkillSphere Portal {rec_info['viewer_route']}")
 
     return bytes(pdf.output())
 

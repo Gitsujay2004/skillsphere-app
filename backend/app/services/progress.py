@@ -13,6 +13,12 @@ logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 3600
 
 
+def invalidate_recommendations_cache(user: User) -> None:
+    """Drop cached AI recommendations (caller is responsible for saving)."""
+    user.cached_recommendations = None
+    user.recommendations_updated_at = None
+
+
 async def _gather_user_context(user: User) -> dict:
     sessions_as_teacher = await Session.find(
         Session.teacher_id == user.id,

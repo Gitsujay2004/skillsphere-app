@@ -2,7 +2,6 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from typing import Optional
-from beanie.operators import In
 
 from app.models.user import User
 from app.models.review import Review
@@ -48,14 +47,18 @@ async def _user_summary(u: User, current_user_id: str = None) -> dict:
     request_status = None
     request_id = None
     if current_user_id:
-        existing = await MatchRequest.find_one(
-            MatchRequest.from_user_id == current_user_id,
-            MatchRequest.to_user_id == u.id,
-            MatchRequest.status == "pending",
-        )
+        from bson import ObjectId
+
+        uid_vals = [ObjectId(current_user_id), str(current_user_id)] if ObjectId.is_valid(str(current_user_id)) else [str(current_user_id)]
+        to_vals = [u.id, str(u.id)]
+        existing = await MatchRequest.get_motor_collection().find_one({
+            "from_user_id": {"$in": uid_vals},
+            "to_user_id": {"$in": to_vals},
+            "status": "pending",
+        })
         if existing:
             request_status = "pending"
-            request_id = str(existing.id)
+            request_id = str(existing["_id"])
 
     return {
         "id": str(u.id),
@@ -161,17 +164,25 @@ async def get_user_profile(
         ser["review_count"] = skill_review_counts.get(s.skill_name.lower(), 0)
         skills_teaching.append(ser)
 
-    existing_request = await MatchRequest.find_one(
-        MatchRequest.from_user_id == current_user.id,
-        MatchRequest.to_user_id == target.id,
-        In(MatchRequest.status, ["pending", "accepted"]),
-    )
+    from_vals = [current_user.id, str(current_user.id)]
+    to_vals = [target.id, str(target.id)]
+    existing_docs = [
+        doc async for doc in MatchRequest.get_motor_collection().find({
+            "from_user_id": {"$in": from_vals},
+            "to_user_id": {"$in": to_vals},
+            "status": {"$in": ["pending", "accepted"]},
+        }).sort("created_at", -1)
+    ]
+    existing_request = existing_docs[0] if existing_docs else None
 
     session_id = None
-    if existing_request and existing_request.status == "accepted":
-        session = await Session.find_one(Session.match_request_id == existing_request.id)
-        if session:
-            session_id = str(session.id)
+    if existing_request and existing_request.get("status") == "accepted":
+        req_oid = existing_request.get("_id")
+        session_doc = await Session.get_motor_collection().find_one({
+            "match_request_id": {"$in": [req_oid, str(req_oid)]}
+        })
+        if session_doc:
+            session_id = str(session_doc["_id"])
 
     return {
         "id": str(target.id),
@@ -204,8 +215,8 @@ async def get_user_profile(
         "skills_teaching": skills_teaching,
         "skills_learning": target.skills_learning,
         "reviews": review_list,
-        "request_status": existing_request.status if existing_request else None,
-        "request_id": str(existing_request.id) if existing_request else None,
+        "request_status": existing_request.get("status") if existing_request else None,
+        "request_id": str(existing_request.get("_id")) if existing_request else None,
         "session_id": session_id,
         "skills_they_can_teach": [s.skill_name for s in target.skills_teaching],
         "created_at": target.created_at.isoformat(),

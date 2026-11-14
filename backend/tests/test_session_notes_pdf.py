@@ -1,0 +1,303 @@
+"""Comprehensive tests for SkillSphere PDF generation (`generate_notes_pdf`)
+and download endpoint (`GET /api/live-sessions/{id}/notes/pdf`), opening and
+verifying the actual generated PDF binary with `pdfplumber`.
+"""
+
+from datetime import datetime
+import io
+import uuid
+
+import httpx
+import pdfplumber
+from bson import ObjectId
+from PIL import Image
+
+from app.main import app
+from app.core.security import create_access_token, hash_password
+from app.models.live_session import LiveSession
+from app.models.user import TeachingSkill, User
+import app.routes.live_sessions as live_sessions_route
+from app.services.session_notes import generate_notes_pdf
+from tests.conftest import run
+
+
+class _FakeGridOut:
+    def __init__(self, data: bytes, metadata: dict | None = None):
+        self._data = data
+        self._pos = 0
+        self.length = len(data)
+        self.metadata = metadata or {}
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._pos >= self.length:
+            return b""
+        if n is None or n < 0:
+            chunk = self._data[self._pos:]
+            self._pos = self.length
+            return chunk
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self):
+        return None
+
+
+class _FakeGridFSBucket:
+    def __init__(self):
+        self.files: dict[ObjectId, tuple[bytes, dict]] = {}
+
+    def put_bytes(self, raw: bytes, content_type: str = "image/jpeg") -> str:
+        oid = ObjectId()
+        self.files[oid] = (raw, {"contentType": content_type})
+        return str(oid)
+
+    async def open_download_stream(self, file_id: ObjectId) -> _FakeGridOut:
+        if file_id not in self.files:
+            raise FileNotFoundError(file_id)
+        raw, meta = self.files[file_id]
+        return _FakeGridOut(raw, meta)
+
+
+def _make_image_bytes(size: tuple[int, int] = (1280, 720), color=(40, 110, 200), fmt="PNG") -> bytes:
+    img = Image.new("RGB", size, color=color)
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _open_pdf(pdf_bytes: bytes):
+    assert pdf_bytes.startswith(b"%PDF-"), "Output is not a valid PDF document"
+    return pdfplumber.open(io.BytesIO(pdf_bytes))
+
+
+def _all_text(pdf) -> str:
+    return "\n".join((page.extract_text() or "") for page in pdf.pages)
+
+
+def test_pdf_normal_python_skill():
+    notes = {
+        "title": "Python — Session Notes",
+        "date": "November 11, 2026",
+        "time": "2:00 PM",
+        "duration": "60 minutes",
+        "teacher": "Ada Lovelace",
+        "student": "Alan Turing",
+        "description": "Covered functions, decorators, and generators cleanly.",
+        "important_points": ["Use functools.wraps on custom decorators", "Prefer generators for streams"],
+    }
+    pdf_bytes = generate_notes_pdf(notes, "python")
+    with _open_pdf(pdf_bytes) as pdf:
+        text = _all_text(pdf)
+        assert "SkillSphere Session Notes" in text
+        assert "Skill Focus: python" in text
+        assert "Ada Lovelace" in text
+        assert "Alan Turing" in text
+        assert "decorators" in text
+        assert "functools.wraps" in text
+
+
+def test_pdf_long_and_unbroken_skill_name():
+    long_skill = (
+        "Advanced Distributed Python Asyncio EventLoop Microservices Architecture "
+        + "WithUnbrokenIdentifier_" + ("X" * 120)
+    )
+    notes = {
+        "title": long_skill,
+        "date": "November 11, 2026",
+        "time": "4:00 PM",
+        "duration": "45 minutes",
+        "teacher": "Grace Hopper",
+        "student": "Linus Torvalds",
+    }
+    pdf_bytes = generate_notes_pdf(notes, long_skill)
+    with _open_pdf(pdf_bytes) as pdf:
+        text = _all_text(pdf)
+        assert "Grace Hopper" in text
+        assert "Advanced Distributed Python" in text
+
+
+def test_pdf_empty_notes_minimal_fallback():
+    pdf_bytes = generate_notes_pdf({}, "")
+    with _open_pdf(pdf_bytes) as pdf:
+        assert len(pdf.pages) == 1
+        text = _all_text(pdf)
+        assert "Session Notes" in text
+        assert "No recording was saved for this session." in text
+
+
+def test_pdf_special_characters_unicode_and_multiparagraph_multipage():
+    paragraphs = "\n\n".join(
+        f"Paragraph {i}: Unicode dash — en-dash – quotes “hello” ‘world’ bullets • arrow → currency ₹500 €250 & accented José Müller."
+        for i in range(1, 55)
+    )
+    notes = {
+        "title": "Architecture Review — José Müller & Team",
+        "date": "November 11, 2026",
+        "time": "6:30 PM",
+        "duration": "90 minutes",
+        "teacher": "José Müller",
+        "student": "Srinivasa Ramanujan",
+        "session_agenda": "Deep dive into async pipelines -> concurrency <= 100 workers & benchmarks.",
+        "description": paragraphs,
+        "discussion_content": [f"[{i:02d}] Student: Question about edge case #{i} with <tags> & symbols" for i in range(1, 25)],
+        "important_points": [f"Key takeaway #{i}: verify latency <= {i * 10}ms" for i in range(1, 16)],
+    }
+    pdf_bytes = generate_notes_pdf(notes, "Python & System Design")
+    with _open_pdf(pdf_bytes) as pdf:
+        assert len(pdf.pages) >= 2
+        text = _all_text(pdf)
+        assert "Paragraph 1:" in text
+        assert "Paragraph 54:" in text
+        assert "System Design" in text
+        assert f"Page 1/{len(pdf.pages)}" in text
+        assert f"Page {len(pdf.pages)}/{len(pdf.pages)}" in text
+
+
+def test_pdf_multiple_large_snapshots_fit_margins_and_pages():
+    snapshots = [
+        {
+            "bytes": _make_image_bytes((3840, 2160), (20, 100, 190)),
+            "label": "4K Architecture Diagram",
+            "captured_at": "Nov 11, 2026 2:10 PM",
+            "source": "manual",
+        },
+        {
+            "bytes": _make_image_bytes((900, 2400), (190, 60, 70)),
+            "label": "Tall Code Walkthrough Screenshot",
+            "captured_at": "Nov 11, 2026 2:20 PM",
+            "source": "auto",
+        },
+        {
+            "bytes": _make_image_bytes((1600, 1200), (50, 150, 80)),
+            "label": "Unit Test Results Terminal",
+            "captured_at": "Nov 11, 2026 2:30 PM",
+            "source": "manual",
+        },
+        {
+            # Corrupted entry mixed in must be skipped gracefully without failing PDF
+            "bytes": b"corrupted-not-an-image",
+            "label": "Corrupted Frame",
+        },
+    ]
+    notes = {
+        "title": "Screen Sharing PDF Layout Test",
+        "teacher": "Ada",
+        "student": "Alan",
+        "date": "November 11, 2026",
+        "time": "2:00 PM",
+        "duration": "60 minutes",
+        "screen_sharing": {"summary": "Teacher shared slides, code, and test output."},
+    }
+    pdf_bytes = generate_notes_pdf(notes, "python", snapshot_images=snapshots)
+    with _open_pdf(pdf_bytes) as pdf:
+        assert len(pdf.pages) >= 2
+        total_images = sum(len(page.images) for page in pdf.pages)
+        assert total_images == 3
+        for page in pdf.pages:
+            for img in page.images:
+                # Must remain inside A4 page bounds (width 595pt, height 842pt)
+                assert img["x0"] >= 35
+                assert img["x1"] <= page.width - 35
+                assert img["bottom"] <= page.height - 40
+        text = _all_text(pdf)
+        assert "4K Architecture Diagram" in text
+        assert "Tall Code Walkthrough Screenshot" in text
+        assert "Unit Test Results Terminal" in text
+
+
+def test_download_notes_pdf_endpoint_ist_offset_and_error_handling():
+    async def _case():
+        fake_gridfs = _FakeGridFSBucket()
+        orig_bucket_fn = live_sessions_route.get_gridfs_bucket
+        live_sessions_route.get_gridfs_bucket = lambda: fake_gridfs
+
+        snap_file_id = fake_gridfs.put_bytes(_make_image_bytes((1280, 720), (30, 144, 255)), "image/jpeg")
+
+        teacher = User(
+            first_name="Priya",
+            last_name="Nair",
+            email=f"pdf_t_{uuid.uuid4().hex[:8]}@skillsphere.test",
+            password_hash=hash_password("Test@1234"),
+            email_verified=True,
+            profile_complete=True,
+            skills_teaching=[TeachingSkill(skill_name="python")],
+        )
+        learner = User(
+            first_name="Karthik",
+            last_name="Rao",
+            email=f"pdf_s_{uuid.uuid4().hex[:8]}@skillsphere.test",
+            password_hash=hash_password("Test@1234"),
+            email_verified=True,
+            profile_complete=True,
+        )
+        await teacher.insert()
+        await learner.insert()
+
+        # Scheduled at 09:00 UTC -> at tz_offset_minutes=-330 (IST +5:30), local time MUST be 2:30 PM
+        ls = LiveSession(
+            teacher_id=teacher.id,
+            student_id=learner.id,
+            skill="python",
+            title="Python Generators & Context Managers",
+            description="Yield mechanics — clean resource handling with with-blocks.",
+            scheduled_time=datetime(2026, 11, 11, 9, 0, 0),
+            duration_minutes=60,
+            status="completed",
+            ai_notes='{"description": "Explored yield from, StopIteration, and @contextmanager.\\n\\nReviewed benchmark memory savings."}',
+            screen_share_used=True,
+            screen_snapshots=[
+                {
+                    "id": "snap01",
+                    "file_id": snap_file_id,
+                    "label": "Generator State Diagram",
+                    "source": "manual",
+                    "captured_at": "2026-11-11T09:15:00Z",
+                }
+            ],
+        )
+        await ls.insert()
+
+        learner_token = create_access_token(str(learner.id))
+
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://testserver",
+            ) as client:
+                resp = await client.get(
+                    f"/api/live-sessions/{ls.id}/notes/pdf?tz_offset_minutes=-330",
+                    headers={"Authorization": f"Bearer {learner_token}"},
+                )
+                assert resp.status_code == 200
+                assert resp.headers["content-type"] == "application/pdf"
+                assert "SkillSphere_python_Session_Notes.pdf" in resp.headers.get("content-disposition", "")
+
+                with _open_pdf(resp.content) as pdf:
+                    text = _all_text(pdf)
+                    assert "Python Generators & Context Managers" in text
+                    assert "Skill Focus: python" in text
+                    assert "Priya Nair" in text
+                    assert "Karthik Rao" in text
+                    assert "2:30 PM" in text
+                    assert "Generator State Diagram" in text
+                    assert sum(len(p.images) for p in pdf.pages) == 1
+
+                # Verify invalid/empty PDF bytes raise HTTP 500 instead of returning broken 200
+                import app.services.session_notes as session_notes_service
+                orig_gen = session_notes_service.generate_notes_pdf
+                session_notes_service.generate_notes_pdf = lambda *args, **kwargs: b""
+                try:
+                    bad_resp = await client.get(
+                        f"/api/live-sessions/{ls.id}/notes/pdf",
+                        headers={"Authorization": f"Bearer {learner_token}"},
+                    )
+                    assert bad_resp.status_code == 500
+                finally:
+                    session_notes_service.generate_notes_pdf = orig_gen
+        finally:
+            live_sessions_route.get_gridfs_bucket = orig_bucket_fn
+            await LiveSession.get_motor_collection().delete_many({"_id": ls.id})
+            await User.get_motor_collection().delete_many({"_id": {"$in": [teacher.id, learner.id]}})
+
+    run(_case())

@@ -22,6 +22,7 @@ from app.services.skill_progress import (
     _progress_dict,
 )
 from app.services.matching import invalidate_matches_cache
+from app.services.progress import invalidate_recommendations_cache
 
 router = APIRouter()
 
@@ -83,38 +84,64 @@ def _serialize_skill(s: TeachingSkill) -> dict:
     }
 
 
+_SKILL_STOPWORDS = {
+    "a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "the", "to", "with",
+}
+
+
 def _skills_match(a: str, b: str) -> bool:
     """Tolerant case-insensitive match between two skill-name strings.
 
-    Learning-list entries and match-request skills can differ in casing,
-    word order and small typos (e.g. learning list "java" vs. an accepted
-    outgoing request for "java programing"). We treat them as the same skill
-    when one side's meaningful (>= 3 char) tokens are a subset of the other's
-    (shorthand vs. full name, e.g. "java" / "java programing"), or when they
-    share a meaningful token and are highly similar overall.
+    Handles casing, whitespace/punctuation variants (e.g. "GenAI" vs "Gen AI",
+    "Node.js" vs "NodeJS"), short skills ("AI", "Go", "C++", "JS"), shorthand
+    subsets ("java" vs "java programing"), and common abbreviations sharing a
+    root token ("Web Dev" vs "Web Development"), while keeping distinct skills
+    ("Java" vs "JavaScript", "C" vs "C++") separate.
     """
-    na = " ".join(a.strip().lower().split())
-    nb = " ".join(b.strip().lower().split())
+    na = " ".join((a or "").strip().lower().split())
+    nb = " ".join((b or "").strip().lower().split())
     if not na or not nb:
         return False
     if na == nb:
         return True
 
-    ta = {w for w in re.split(r"[^a-z0-9]+", na) if len(w) >= 3}
-    tb = {w for w in re.split(r"[^a-z0-9]+", nb) if len(w) >= 3}
+    ca = re.sub(r"[^a-z0-9+#]", "", na)
+    cb = re.sub(r"[^a-z0-9+#]", "", nb)
+    if ca and ca == cb:
+        return True
 
+    def _tokens(s: str) -> set[str]:
+        parts = [
+            w.rstrip(".") if len(w) > 1 and w.endswith(".") else w
+            for w in re.split(r"[\s/,&()\-_]+", s)
+        ]
+        return {
+            w for w in parts
+            if w and w not in _SKILL_STOPWORDS and (len(w) >= 2 or w in {"c", "r"})
+        }
+
+    ta = _tokens(na)
+    tb = _tokens(nb)
     if not ta or not tb:
         return False
 
-    # One name is a shorthand/subset of the other, e.g. "java" vs "java programing".
+    # Subset match handles shorthand vs full name, e.g. "ai" vs "gen ai" or "java" vs "java programing".
     if ta <= tb or tb <= ta:
         return True
 
     shared = ta & tb
-    if not shared:
+    if shared:
+        if SequenceMatcher(None, na, nb).ratio() >= 0.7:
+            return True
+        smaller, larger = (ta, tb) if len(ta) <= len(tb) else (tb, ta)
+        if all(
+            t in larger or any(len(t) >= 3 and lt.startswith(t) for lt in larger)
+            for t in smaller
+        ):
+            return True
         return False
 
-    return SequenceMatcher(None, na, nb).ratio() >= 0.7
+    return bool(ca and cb and SequenceMatcher(None, ca, cb).ratio() >= 0.82)
 
 
 async def _connected_skill_names(user_id) -> list[str]:
@@ -346,6 +373,7 @@ async def add_learning_skill(
     user.skills_learning.append(name)
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
+    invalidate_recommendations_cache(user)
     await user.save()
 
     await ensure_progress(user.id, name)
@@ -369,6 +397,7 @@ async def remove_learning_skill(
 
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
+    invalidate_recommendations_cache(user)
     await user.save()
 
     await remove_progress(user.id, skill_name)
@@ -440,6 +469,8 @@ async def cancel_learning_skill(
     # Remove the skill from the active learning list
     user.skills_learning = [s for s in user.skills_learning if s.lower() != skill_name.lower()]
     user.updated_at = now
+    invalidate_matches_cache(user)
+    invalidate_recommendations_cache(user)
     await user.save()
 
     # Remove only the in-progress progress entry (acquired skills stay acquired)
@@ -486,6 +517,8 @@ async def acquire_learning_skill(skill_name: str, user: User = Depends(get_curre
 
     user.skills_learning = [s for s in user.skills_learning if s.lower() != skill_name.lower()]
     user.updated_at = datetime.utcnow()
+    invalidate_matches_cache(user)
+    invalidate_recommendations_cache(user)
     await user.save()
 
     return {
