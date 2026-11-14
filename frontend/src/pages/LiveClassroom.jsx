@@ -1,22 +1,155 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, forwardRef, useImperativeHandle } from "react";
 import { useParams, useNavigate, Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { useRecording } from "../lib/useRecording.js";
+import {
+  buildIceServers,
+  classifyRemoteTrack,
+  computeFrameSignature,
+  framesAreNearlyIdentical,
+  formatRecordingDuration,
+  isScreenShareSupported,
+  stepZoom,
+} from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
-import { Video, Mic, Hand, ScreenShare } from "lucide-react";
+import {
+  Video,
+  VideoOff,
+  Mic,
+  MicOff,
+  Hand,
+  ScreenShare,
+  Camera,
+  Square,
+  Circle,
+  AlertCircle,
+  RefreshCw,
+  Info,
+  Maximize,
+  Minimize,
+  ZoomIn,
+  ZoomOut,
+  RotateCcw,
+} from "lucide-react";
 
-const ICE_SERVERS = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+// TURN is optional but required for reliable mobile/cellular sessions. Configure
+// VITE_TURN_URL, VITE_TURN_USER, and VITE_TURN_PASS in frontend/.env.
+const ICE_SERVERS = buildIceServers(import.meta.env);
+
+// Set `localStorage.SKILLSPHERE_DEBUG = "1"` (or run a dev build) to enable the
+// verbose WebRTC/signaling tracing used to diagnose screen-share negotiation.
+const DEBUG =
+  (typeof import.meta !== "undefined" && import.meta.env?.DEV) ||
+  (typeof window !== "undefined" && window.localStorage?.getItem("SKILLSPHERE_DEBUG") === "1");
+
+function debugLog(...args) {
+  if (DEBUG) console.log(...args);
+}
 
 const COLORS = ["#1a1a2e", "#e94560", "#0f3460", "#16213e", "#533483", "#e94560", "#f39c12", "#27ae60", "#3498db", "#9b59b6"];
 
+// ── Screen share zoom (tap-to-enlarge + drag-to-pan) ───────────
+
+function useScreenZoom(containerRef, active, { step = 0.75, min = 1, max = 4, doubleTapScale = 2.5 } = {}) {
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+  useEffect(() => {
+    panRef.current = pan;
+  }, [pan]);
+
+  const reset = useCallback(() => {
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, []);
+  const zoomIn = useCallback(() => setZoom((z) => stepZoom(z, 1, step, min, max)), [step, min, max]);
+  const zoomOut = useCallback(() => {
+    setZoom((z) => {
+      const next = stepZoom(z, -1, step, min, max);
+      if (next <= min) setPan({ x: 0, y: 0 });
+      return next;
+    });
+  }, [step, min, max]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !active) return undefined;
+
+    let lastTap = 0;
+    let downPos = null;
+    let dragging = false;
+    let startPoint = { x: 0, y: 0 };
+    let startPan = { x: 0, y: 0 };
+
+    const isInteractive = (target) =>
+      Boolean(target && typeof target.closest === "function" && target.closest("button, a, input, label, select, textarea"));
+
+    const onDown = (e) => {
+      if (isInteractive(e.target)) return;
+      downPos = { x: e.clientX, y: e.clientY };
+      if (zoomRef.current > min) {
+        dragging = true;
+        startPoint = { x: e.clientX, y: e.clientY };
+        startPan = { ...panRef.current };
+        try { el.setPointerCapture(e.pointerId); } catch {}
+      }
+    };
+
+    const onMove = (e) => {
+      if (!dragging) return;
+      setPan({ x: startPan.x + (e.clientX - startPoint.x), y: startPan.y + (e.clientY - startPoint.y) });
+    };
+
+    const onUp = (e) => {
+      const moved = downPos ? Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) : 999;
+      const wasDragging = dragging;
+      dragging = false;
+      if (wasDragging) {
+        try { el.releasePointerCapture(e.pointerId); } catch {}
+      }
+      if (moved >= 8 || isInteractive(e.target)) {
+        downPos = null;
+        return;
+      }
+      downPos = null;
+      const now = Date.now();
+      if (now - lastTap < 300) {
+        if (zoomRef.current > min) reset();
+        else setZoom(doubleTapScale);
+        lastTap = 0;
+      } else {
+        lastTap = now;
+      }
+    };
+
+    el.addEventListener("pointerdown", onDown);
+    el.addEventListener("pointermove", onMove);
+    el.addEventListener("pointerup", onUp);
+    el.addEventListener("pointercancel", onUp);
+    return () => {
+      el.removeEventListener("pointerdown", onDown);
+      el.removeEventListener("pointermove", onMove);
+      el.removeEventListener("pointerup", onUp);
+      el.removeEventListener("pointercancel", onUp);
+    };
+  }, [active, containerRef, min, max, doubleTapScale, reset]);
+
+  return { zoom, pan, reset, zoomIn, zoomOut };
+}
+
 // ── Whiteboard ─────────────────────────────────────────────────
 
-function Whiteboard({ wsRef, isTeacher }) {
+const Whiteboard = forwardRef(function Whiteboard({ wsRef, isTeacher }, ref) {
   const canvasRef = useRef(null);
   const [tool, setTool] = useState("pen");
   const [color, setColor] = useState(COLORS[0]);
@@ -24,6 +157,32 @@ function Whiteboard({ wsRef, isTeacher }) {
   const drawing = useRef(false);
   const lastPoint = useRef(null);
   const historyRef = useRef([]);
+
+  useImperativeHandle(ref, () => ({
+    hasStrokes: () => historyRef.current.length > 0,
+    getStrokeCount: () => historyRef.current.length,
+    capturePng: () =>
+      new Promise((resolve) => {
+        const source = canvasRef.current;
+        if (!source || !source.width || !source.height) {
+          resolve(null);
+          return;
+        }
+        try {
+          const out = document.createElement("canvas");
+          out.width = source.width;
+          out.height = source.height;
+          const outCtx = out.getContext("2d");
+          outCtx.fillStyle = "#ffffff";
+          outCtx.fillRect(0, 0, out.width, out.height);
+          outCtx.drawImage(source, 0, 0);
+          out.toBlob((blob) => resolve(blob), "image/png");
+        } catch (err) {
+          console.warn("[Whiteboard] capture failed:", err);
+          resolve(null);
+        }
+      }),
+  }), []);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -187,7 +346,7 @@ function Whiteboard({ wsRef, isTeacher }) {
           <button
             key={t}
             onClick={() => setTool(t)}
-            className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+            className={`inline-flex items-center px-3 py-1.5 min-h-[44px] text-xs font-medium rounded-lg transition-colors ${
               tool === t
                 ? "bg-brand-500 text-white"
                 : "bg-white dark:bg-stone-700 text-stone-600 dark:text-stone-300 hover:bg-stone-50 dark:hover:bg-stone-600"
@@ -224,11 +383,11 @@ function Whiteboard({ wsRef, isTeacher }) {
         />
 
         <div className="ml-auto flex items-center gap-1">
-          <button onClick={handleUndo} className="px-2 py-1 text-xs text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700 rounded-lg">
+          <button onClick={handleUndo} className="inline-flex items-center px-2 py-1 min-h-[44px] text-xs text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700 rounded-lg">
             Undo
           </button>
           {isTeacher && (
-            <button onClick={handleClear} className="px-2 py-1 text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded-lg">
+            <button onClick={handleClear} className="inline-flex items-center px-2 py-1 min-h-[44px] text-xs text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded-lg">
               Clear
             </button>
           )}
@@ -243,13 +402,14 @@ function Whiteboard({ wsRef, isTeacher }) {
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           onPointerLeave={handlePointerUp}
-          style={{ touchAction: "none" }}
+          style={{ touchAction: "none", WebkitTapHighlightColor: "transparent", userSelect: "none" }}
         />
       </div>
     </div>
   );
-}
+});
 
 
 // ── Classroom Chat ─────────────────────────────────────────────
@@ -328,6 +488,9 @@ export default function LiveClassroom() {
   const [loading, setLoading] = useState(true);
   const [inCall, setInCall] = useState(false);
   const [peerConnected, setPeerConnected] = useState(false);
+  const [wsStatus, setWsStatus] = useState("disconnected");
+  const [audioMuted, setAudioMuted] = useState(false);
+  const [videoMuted, setVideoMuted] = useState(false);
   const [handRaised, setHandRaised] = useState(false);
   const [raisedHands, setRaisedHands] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
@@ -338,64 +501,285 @@ export default function LiveClassroom() {
   const [endedMessage, setEndedMessage] = useState(null);
   const [screenSharing, setScreenSharing] = useState(false);
   const [remoteScreenSharing, setRemoteScreenSharing] = useState(false);
+  // Mobile browsers can reject autoplay even for muted video when the source is
+  // attached while the element is hidden; surface a tap-to-play fallback.
+  const [screenPlayBlocked, setScreenPlayBlocked] = useState(false);
+  const [cameraPlayBlocked, setCameraPlayBlocked] = useState(false);
+  const [debugOpen, setDebugOpen] = useState(false);
+  const [debugInfo, setDebugInfo] = useState(() => ({
+    secure: typeof window !== "undefined" ? Boolean(window.isSecureContext) : false,
+    mediaDevices:
+      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia),
+    webrtc: typeof RTCPeerConnection !== "undefined",
+    inCall: false,
+    pc: false,
+    signaling: "closed",
+    ice: "new",
+    connection: "new",
+    remoteTracks: 0,
+    screenActive: false,
+    lastError: "",
+  }));
+  const [remoteRecordingStatus, setRemoteRecordingStatus] = useState("idle");
+  const [shareRecordingWithStudent, setShareRecordingWithStudent] = useState(true);
+  const [snapshotCount, setSnapshotCount] = useState(0);
+  const [capturingSnapshot, setCapturingSnapshot] = useState(false);
+  const [mediaNotice, setMediaNotice] = useState(null);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
+  const canShareScreen = isScreenShareSupported();
+  const updateDebug = useCallback((patch) => {
+    setDebugInfo((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const sessionRef = useRef(null);
+  const videoStageRef = useRef(null);
   const localVideoRef = useRef(null);
   const remoteVideoRef = useRef(null);
   const remoteScreenVideoRef = useRef(null);
   const localScreenVideoRef = useRef(null);
+  const remoteAudioRef = useRef(null);
+
   const pcRef = useRef(null);
   const localStreamRef = useRef(null);
   const screenShareStreamRef = useRef(null);
   const screenTrackRef = useRef(null);
+  const screenAudioTrackRef = useRef(null);
+  const screenSendersRef = useRef([]);
   const remoteCameraStreamRef = useRef(null);
   const remoteScreenStreamRef = useRef(null);
+  const remoteAudioStreamRef = useRef(null);
+
+  const remoteCameraStreamIdRef = useRef(null);
+  const remoteScreenStreamIdRef = useRef(null);
+  const remoteScreenTrackIdRef = useRef(null);
+  const remoteScreenActiveRef = useRef(false);
+
   const renegotiatingRef = useRef(false);
+  const makingOfferRef = useRef(false);
+  const ignoreOfferRef = useRef(false);
+  const handlingOfferRef = useRef(false);
+  const pendingRenegotiationRef = useRef(false);
   const wsRef = useRef(null);
   const remotePeerIdRef = useRef(null);
   const pendingCandidatesRef = useRef([]);
   const pendingOutgoingCandidatesRef = useRef([]);
 
+  const intentionalHangupRef = useRef(false);
+  const sessionEndedRef = useRef(false);
+  const inCallRef = useRef(false);
+  const reconnectTimerRef = useRef(null);
+  const reconnectAttemptRef = useRef(0);
+  const autoStartedRecRef = useRef(false);
+  const snapshotTimerRef = useRef(null);
+  const snapshotInitialTimerRef = useRef(null);
+  const classStartedAtRef = useRef(null);
+  const whiteboardRef = useRef(null);
+  const whiteboardTimerRef = useRef(null);
+  const lastWhiteboardStrokeCountRef = useRef(0);
+  const lastScreenSignatureRef = useRef(null);
+  const screenSnapshotBusyRef = useRef(false);
+
   const attachLocalVideo = useCallback((el) => {
     localVideoRef.current = el;
-    if (el && localStreamRef.current) el.srcObject = localStreamRef.current;
+    if (el && localStreamRef.current) {
+      el.srcObject = localStreamRef.current;
+      el.play?.().catch(() => {});
+    }
+  }, []);
+
+  const attachRemoteCameraVideo = useCallback((el) => {
+    remoteVideoRef.current = el;
+    if (el && remoteCameraStreamRef.current) {
+      el.srcObject = remoteCameraStreamRef.current;
+      el.play?.().catch(() => {});
+    }
   }, []);
 
   const attachRemoteScreenVideo = useCallback((el) => {
     remoteScreenVideoRef.current = el;
-    if (el && remoteScreenStreamRef.current) el.srcObject = remoteScreenStreamRef.current;
+    if (el && remoteScreenStreamRef.current) {
+      el.srcObject = remoteScreenStreamRef.current;
+      el.play?.().catch(() => {});
+    }
   }, []);
 
   const attachLocalScreenVideo = useCallback((el) => {
     localScreenVideoRef.current = el;
-    if (el && screenShareStreamRef.current) el.srcObject = screenShareStreamRef.current;
+    if (el && screenShareStreamRef.current) {
+      el.srcObject = screenShareStreamRef.current;
+      el.play?.().catch(() => {});
+    }
+  }, []);
+
+  const attachRemoteAudio = useCallback((el) => {
+    remoteAudioRef.current = el;
+    if (el && remoteAudioStreamRef.current) {
+      el.srcObject = remoteAudioStreamRef.current;
+      el.play?.().catch(() => {});
+    }
   }, []);
 
   const attachRemoteCameraStream = useCallback(() => {
-    if (remoteVideoRef.current && remoteCameraStreamRef.current) {
-      remoteVideoRef.current.srcObject = remoteCameraStreamRef.current;
-    }
+    const el = remoteVideoRef.current;
+    if (!el || !remoteCameraStreamRef.current) return;
+    el.srcObject = remoteCameraStreamRef.current;
+    const played = el.play?.();
+    played
+      ?.then?.(() => setCameraPlayBlocked(false))
+      .catch?.((err) => {
+        if (err?.name === "NotAllowedError") setCameraPlayBlocked(true);
+        debugLog("[WebRTC] remote camera play() blocked:", err?.name);
+      });
+  }, []);
+
+  const attachRemoteScreenStream = useCallback(() => {
+    const el = remoteScreenVideoRef.current;
+    if (!el || !remoteScreenStreamRef.current) return;
+    el.srcObject = remoteScreenStreamRef.current;
+    const played = el.play?.();
+    played
+      ?.then?.(() => {
+        setScreenPlayBlocked(false);
+        debugLog("[WebRTC] remote screen playing", {
+          streamId: remoteScreenStreamRef.current?.id,
+          videoWidth: el.videoWidth,
+          videoHeight: el.videoHeight,
+        });
+      })
+      .catch?.((err) => {
+        // Autoplay policy rejection — show an explicit "tap to view" affordance.
+        if (err?.name === "NotAllowedError") setScreenPlayBlocked(true);
+        debugLog("[WebRTC] remote screen play() blocked:", err?.name);
+      });
+  }, []);
+
+  const resumeRemoteScreenPlayback = useCallback(() => {
+    const el = remoteScreenVideoRef.current;
+    if (!el) return;
+    el.play?.().then(() => setScreenPlayBlocked(false)).catch(() => {});
+  }, []);
+
+  const resumeRemoteCameraPlayback = useCallback(() => {
+    const el = remoteVideoRef.current;
+    if (!el) return;
+    el.play?.().then(() => setCameraPlayBlocked(false)).catch(() => {});
   }, []);
 
   const isTeacher = session?.my_role === "teacher";
   const isSharing = screenSharing || remoteScreenSharing;
   const showScreenMain = isSharing && mainTab === "screen";
-  const { startRecording, stopRecording, uploadRecording } = useRecording(
-    liveSessionId, remoteVideoRef, localStreamRef, isTeacher
-  );
+
+  const { zoom, pan, reset: resetZoom, zoomIn, zoomOut } = useScreenZoom(videoStageRef, inCall && showScreenMain);
 
   useEffect(() => {
-    if (classStarted && peerConnected && isTeacher) {
-      startRecording();
+    resetZoom();
+  }, [screenSharing, remoteScreenSharing, mainTab, resetZoom]);
+
+  useEffect(() => {
+    const sync = () =>
+      setIsFullscreen(Boolean(document.fullscreenElement || document.webkitFullscreenElement));
+    document.addEventListener("fullscreenchange", sync);
+    document.addEventListener("webkitfullscreenchange", sync);
+    return () => {
+      document.removeEventListener("fullscreenchange", sync);
+      document.removeEventListener("webkitfullscreenchange", sync);
+    };
+  }, []);
+
+  const toggleScreenFullscreen = useCallback(() => {
+    const stage = videoStageRef.current;
+    const video = remoteScreenSharing ? remoteScreenVideoRef.current : localScreenVideoRef.current;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      try { exit?.call(document); } catch {}
+      return;
     }
-  }, [classStarted, peerConnected, isTeacher, startRecording]);
+    const target = stage || video;
+    if (!target) return;
+    const request = target.requestFullscreen || target.webkitRequestFullscreen || target.msRequestFullscreen;
+    if (request) {
+      try {
+        const result = request.call(target);
+        result?.catch?.(() => {});
+      } catch {}
+      return;
+    }
+    if (video && typeof video.webkitEnterFullscreen === "function") {
+      try { video.webkitEnterFullscreen(); } catch {}
+    }
+  }, [remoteScreenSharing]);
+
+  const notifyRecordingState = useCallback((nextStatus, durSecs) => {
+    if (wsRef.current?.readyState === WebSocket.OPEN && (nextStatus === "recording" || nextStatus === "idle")) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: "recording_status",
+          recording_status: nextStatus,
+          duration_seconds: durSecs,
+        })
+      );
+    }
+  }, []);
+
+  const {
+    isRecording,
+    recordingStatus,
+    recordingDuration,
+    recordingError,
+    recordedBlobUrl,
+    startRecording,
+    stopRecording,
+    uploadRecording,
+    clearRecordingError,
+  } = useRecording({
+    liveSessionId,
+    isTeacher,
+    localStreamRef,
+    remoteCameraStreamRef,
+    remoteAudioStreamRef,
+    remoteScreenStreamRef,
+    screenShareStreamRef,
+    onRecordingStateChange: notifyRecordingState,
+  });
+
+  const sessionIsLive = classStarted || session?.effective_status === "live";
+
+  useEffect(() => {
+    if (!isTeacher || !sessionIsLive) return;
+    if (sessionEndedRef.current || endingClass) return;
+    if (autoStartedRecRef.current || recordingStatus !== "idle") return;
+    autoStartedRecRef.current = true;
+    if (!classStartedAtRef.current) classStartedAtRef.current = Date.now();
+    debugLog("[Recording] auto-starting for live classroom session");
+    startRecording().then((ok) => {
+      if (!ok) console.warn("[Recording] auto-start failed; recording remains off");
+    });
+  }, [sessionIsLive, isTeacher, endingClass, recordingStatus, startRecording]);
 
   useEffect(() => {
     if (isSharing) setMainTab("screen");
   }, [isSharing]);
 
+  // Keep visible video elements playing cleanly whenever layout or screen share toggles
+  useEffect(() => {
+    if (!inCall) return;
+    remoteScreenVideoRef.current?.play?.().catch(() => {});
+    localScreenVideoRef.current?.play?.().catch(() => {});
+    remoteVideoRef.current?.play?.().catch(() => {});
+    localVideoRef.current?.play?.().catch(() => {});
+    remoteAudioRef.current?.play?.().catch(() => {});
+  }, [inCall, showScreenMain, screenSharing, remoteScreenSharing, peerConnected]);
+
+  useEffect(() => {
+    sessionRef.current = session;
+  }, [session]);
+
   useEffect(() => {
     loadSession();
-    return () => { hangup(); };
+    return () => {
+      hangup();
+    };
   }, [liveSessionId]);
 
   async function loadSession() {
@@ -405,7 +789,15 @@ export default function LiveClassroom() {
       setSession(data);
       setTitle(`${data.skill} — Live Classroom`);
       setClassStarted(data.status === "live");
+      if (data.class_started_at) {
+        const startedMs = Date.parse(data.class_started_at);
+        if (!Number.isNaN(startedMs)) classStartedAtRef.current = startedMs;
+      }
+      setSnapshotCount(data.snapshot_count || 0);
+      setShareRecordingWithStudent(data.recording_shared_with_student !== false);
+      setRemoteRecordingStatus(data.recording_status || "idle");
       if (data.status === "completed" || data.status === "cancelled" || data.status === "expired") {
+        sessionEndedRef.current = true;
         setEndedMessage(
           data.status === "cancelled"
             ? "This session was cancelled."
@@ -419,11 +811,68 @@ export default function LiveClassroom() {
     }
   }
 
+  function clearSnapshotTimers() {
+    if (snapshotInitialTimerRef.current) {
+      clearTimeout(snapshotInitialTimerRef.current);
+      snapshotInitialTimerRef.current = null;
+    }
+    if (snapshotTimerRef.current) {
+      clearInterval(snapshotTimerRef.current);
+      snapshotTimerRef.current = null;
+    }
+  }
+
+  function clearReconnectTimer() {
+    if (reconnectTimerRef.current) {
+      clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+  }
+
+  function reconcileRemoteVideoTracks() {
+    const camStream = remoteCameraStreamRef.current;
+    const scrStream = remoteScreenStreamRef.current;
+    if (!camStream || !scrStream) return;
+
+    const targetScreenId = remoteScreenStreamIdRef.current;
+    const targetTrackId = remoteScreenTrackIdRef.current;
+    const knownCamId = remoteCameraStreamIdRef.current;
+
+    if (!remoteScreenActiveRef.current) return;
+
+    const camVideos = camStream.getVideoTracks();
+    for (const vt of camVideos) {
+      const srcId = vt._sourceStreamId || "";
+      const isMatch =
+        (targetTrackId && vt.id === targetTrackId) ||
+        (targetScreenId && srcId === targetScreenId) ||
+        (knownCamId && srcId && srcId !== knownCamId);
+      if (isMatch) {
+        camStream.removeTrack(vt);
+        if (!scrStream.getVideoTracks().some((t) => t.id === vt.id)) {
+          scrStream.addTrack(vt);
+        }
+      }
+    }
+    attachRemoteCameraStream();
+    attachRemoteScreenStream();
+  }
+
+  function signalingStreamPayload() {
+    return {
+      camera_stream_id: localStreamRef.current?.id || null,
+      screen_stream_id: screenShareStreamRef.current?.id || null,
+      screen_track_id: screenTrackRef.current?.id || null,
+    };
+  }
+
   function flushPendingCandidates() {
     if (!pcRef.current) return;
     while (pendingCandidatesRef.current.length > 0) {
       const c = pendingCandidatesRef.current.shift();
-      pcRef.current.addIceCandidate(new RTCIceCandidate(c));
+      pcRef.current.addIceCandidate(new RTCIceCandidate(c)).catch((err) => {
+        console.warn("[WebRTC] addIceCandidate warning:", err);
+      });
     }
   }
 
@@ -431,6 +880,7 @@ export default function LiveClassroom() {
     if (!remotePeerIdRef.current || wsRef.current?.readyState !== WebSocket.OPEN) return;
     while (pendingOutgoingCandidatesRef.current.length > 0) {
       const c = pendingOutgoingCandidatesRef.current.shift();
+      debugLog("[Signal] flush ice-candidate", { to: remotePeerIdRef.current, type: c?.type });
       wsRef.current.send(JSON.stringify({ type: "ice-candidate", candidate: c, to: remotePeerIdRef.current }));
     }
   }
@@ -438,119 +888,626 @@ export default function LiveClassroom() {
   async function createOfferTo(peerId) {
     const pc = pcRef.current;
     if (!pc || wsRef.current?.readyState !== WebSocket.OPEN) return;
-    if (pc.connectionState === "connected" || pc.connectionState === "completed") return;
     remotePeerIdRef.current = peerId;
+    flushOutgoingCandidates();
+    if (pc.signalingState !== "stable" || makingOfferRef.current) {
+      pendingRenegotiationRef.current = true;
+      return;
+    }
+    makingOfferRef.current = true;
+    renegotiatingRef.current = true;
+    pendingRenegotiationRef.current = false;
     try {
-      console.log("[WebRTC] creating offer for", peerId);
+      debugLog("[WebRTC] creating offer for", peerId);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      console.log("[Signal] sending offer via signaling to", peerId);
-      wsRef.current.send(JSON.stringify({ type: "offer", sdp: pc.localDescription, to: peerId }));
+      debugLog("[Signal] sending offer via signaling to", peerId, signalingStreamPayload());
+      wsRef.current.send(
+        JSON.stringify({
+          type: "offer",
+          sdp: pc.localDescription,
+          to: peerId,
+          ...signalingStreamPayload(),
+        })
+      );
     } catch (err) {
       console.error("[WebRTC] createOffer failed:", err);
+      if (pcRef.current && pcRef.current.signalingState !== "stable" && pcRef.current.connectionState !== "closed") {
+        pendingRenegotiationRef.current = true;
+      }
+    } finally {
+      makingOfferRef.current = false;
+      renegotiatingRef.current = false;
     }
   }
 
   async function renegotiate() {
     const pc = pcRef.current;
-    if (!pc || wsRef.current?.readyState !== WebSocket.OPEN || !remotePeerIdRef.current) return;
-    if (renegotiatingRef.current || pc.signalingState !== "stable") return;
+    if (!pc || wsRef.current?.readyState !== WebSocket.OPEN || !remotePeerIdRef.current) {
+      pendingRenegotiationRef.current = true;
+      return;
+    }
+    if (makingOfferRef.current || renegotiatingRef.current || pc.signalingState !== "stable") {
+      pendingRenegotiationRef.current = true;
+      return;
+    }
+    makingOfferRef.current = true;
     renegotiatingRef.current = true;
+    pendingRenegotiationRef.current = false;
     try {
-      console.log("[WebRTC] renegotiating with", remotePeerIdRef.current);
+      debugLog("[WebRTC] renegotiating with", remotePeerIdRef.current, signalingStreamPayload());
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      wsRef.current.send(JSON.stringify({ type: "offer", sdp: pc.localDescription, to: remotePeerIdRef.current }));
+      wsRef.current.send(
+        JSON.stringify({
+          type: "offer",
+          sdp: pc.localDescription,
+          to: remotePeerIdRef.current,
+          ...signalingStreamPayload(),
+        })
+      );
     } catch (err) {
       console.error("[WebRTC] renegotiation failed:", err);
+      if (pcRef.current && pcRef.current.signalingState !== "stable" && pcRef.current.connectionState !== "closed") {
+        pendingRenegotiationRef.current = true;
+      }
     } finally {
+      makingOfferRef.current = false;
       renegotiatingRef.current = false;
+      if (
+        !handlingOfferRef.current &&
+        pendingRenegotiationRef.current &&
+        pcRef.current?.signalingState === "stable"
+      ) {
+        pendingRenegotiationRef.current = false;
+        renegotiate();
+      }
     }
+  }
+
+  function flushPendingRenegotiation() {
+    if (!pendingRenegotiationRef.current) return;
+    const pc = pcRef.current;
+    if (!pc || !remotePeerIdRef.current || pc.signalingState !== "stable") return;
+    pendingRenegotiationRef.current = false;
+    renegotiate();
+  }
+
+  // Screen content is text-heavy; keep sharpness and cap bitrate/frame-rate so
+  // phones (often on cellular) can decode it without stalling.
+  function applyScreenSenderParams(pc, track) {
+    try {
+      const sender = pc?.getSenders?.().find((s) => s.track === track);
+      const params = sender?.getParameters?.();
+      if (!sender || !params) return;
+      if ("degradationPreference" in params) params.degradationPreference = "maintain-resolution";
+      const encodings = params.encodings && params.encodings.length ? params.encodings : [{}];
+      encodings.forEach((enc) => {
+        enc.maxBitrate = 2_500_000;
+        enc.maxFramerate = 15;
+      });
+      params.encodings = encodings;
+      Promise.resolve(sender.setParameters(params)).catch(() => {});
+    } catch {}
+  }
+
+  function ensureReceiveTransceivers(pc) {
+    const kinds = new Set();
+    try {
+      pc.getTransceivers().forEach((transceiver) => {
+        const kind = transceiver.receiver?.track?.kind || transceiver.sender?.track?.kind;
+        if (kind) kinds.add(kind);
+      });
+    } catch {}
+    ["audio", "video"].forEach((kind) => {
+      if (kinds.has(kind)) return;
+      try {
+        pc.addTransceiver(kind, { direction: "recvonly" });
+      } catch {}
+    });
+  }
+
+  function countLiveRemoteTracks() {
+    return [remoteCameraStreamRef.current, remoteScreenStreamRef.current, remoteAudioStreamRef.current]
+      .filter(Boolean)
+      .reduce(
+        (total, stream) => total + stream.getTracks().filter((track) => track.readyState === "live").length,
+        0
+      );
+  }
+
+  function createPeerConnection() {
+    if (pcRef.current) {
+      try {
+        pcRef.current.onicecandidate = null;
+        pcRef.current.ontrack = null;
+        pcRef.current.onnegotiationneeded = null;
+        pcRef.current.onsignalingstatechange = null;
+        pcRef.current.oniceconnectionstatechange = null;
+        pcRef.current.close();
+      } catch {}
+      pcRef.current = null;
+    }
+
+    const pc = new RTCPeerConnection(ICE_SERVERS);
+    pcRef.current = pc;
+    remoteCameraStreamRef.current = new MediaStream();
+    remoteScreenStreamRef.current = new MediaStream();
+    remoteAudioStreamRef.current = new MediaStream();
+    // The <video>/<audio> elements stay mounted across reconnects, so point them
+    // at the freshly created MediaStream objects immediately instead of leaving
+    // them bound to the previous (now empty) ones.
+    attachRemoteCameraStream();
+    attachRemoteScreenStream();
+    attachRemoteAudio();
+    renegotiatingRef.current = false;
+    makingOfferRef.current = false;
+    ignoreOfferRef.current = false;
+    handlingOfferRef.current = false;
+    pendingRenegotiationRef.current = false;
+    pendingCandidatesRef.current = [];
+    screenSendersRef.current = [];
+    updateDebug({
+      pc: true,
+      signaling: pc.signalingState,
+      ice: pc.iceConnectionState,
+      connection: pc.connectionState,
+      remoteTracks: 0,
+      lastError: "",
+    });
+
+    if (localStreamRef.current) {
+      localStreamRef.current.getTracks().forEach((track) => {
+        pc.addTrack(track, localStreamRef.current);
+      });
+    }
+    // A learner with only a mic still needs a receive-only video transceiver;
+    // otherwise their initial offer has no video m-line and the teacher camera
+    // cannot be attached until a later screen-share renegotiation.
+    ensureReceiveTransceivers(pc);
+
+    if (screenShareStreamRef.current && screenTrackRef.current && screenTrackRef.current.readyState === "live") {
+      const sVideo = pc.addTrack(screenTrackRef.current, screenShareStreamRef.current);
+      screenSendersRef.current.push(sVideo);
+      try { screenTrackRef.current.contentHint = "detail"; } catch {}
+      applyScreenSenderParams(pc, screenTrackRef.current);
+      if (screenAudioTrackRef.current && screenAudioTrackRef.current.readyState === "live") {
+        const sAudio = pc.addTrack(screenAudioTrackRef.current, screenShareStreamRef.current);
+        screenSendersRef.current.push(sAudio);
+      }
+    }
+
+    pc.ontrack = (ev) => {
+      const track = ev.track;
+      const incomingStreamId = ev.streams?.[0]?.id || "";
+      track._sourceStreamId = incomingStreamId;
+
+      const cameraStream = remoteCameraStreamRef.current;
+      const screenStream = remoteScreenStreamRef.current;
+      const audioStream = remoteAudioStreamRef.current;
+
+      const liveCamVideos = cameraStream
+        .getVideoTracks()
+        .filter((t) => t.readyState === "live").length;
+
+      const target = classifyRemoteTrack({
+        trackKind: track.kind,
+        trackId: track.id,
+        streamId: incomingStreamId,
+        remoteCameraStreamId: remoteCameraStreamIdRef.current,
+        remoteScreenStreamId: remoteScreenStreamIdRef.current,
+        remoteScreenTrackId: remoteScreenTrackIdRef.current,
+        remoteScreenActive: remoteScreenActiveRef.current,
+        existingCameraVideoCount: liveCamVideos,
+      });
+
+      debugLog("[WebRTC] ontrack", {
+        kind: track.kind,
+        trackId: track.id,
+        streamId: incomingStreamId,
+        label: track.label,
+        target,
+        remoteCameraStreamId: remoteCameraStreamIdRef.current,
+        remoteScreenStreamId: remoteScreenStreamIdRef.current,
+        remoteScreenTrackId: remoteScreenTrackIdRef.current,
+        remoteScreenActive: remoteScreenActiveRef.current,
+      });
+
+      if (target === "audio") {
+        if (!audioStream.getAudioTracks().some((t) => t.id === track.id)) {
+          audioStream.addTrack(track);
+        }
+        if (!cameraStream.getAudioTracks().some((t) => t.id === track.id)) {
+          cameraStream.addTrack(track);
+        }
+        if (remoteAudioRef.current) {
+          remoteAudioRef.current.srcObject = audioStream;
+          remoteAudioRef.current.play?.().catch(() => {});
+        }
+      } else if (target === "screen") {
+        screenStream
+          .getVideoTracks()
+          .filter((t) => t.id !== track.id && t.readyState !== "live")
+          .forEach((dead) => screenStream.removeTrack(dead));
+        if (!screenStream.getVideoTracks().some((t) => t.id === track.id)) {
+          screenStream.addTrack(track);
+        }
+        track.onended = () => {
+          debugLog("[WebRTC] remote screen track ended", track.id);
+          if (remoteScreenStreamRef.current) {
+            remoteScreenStreamRef.current.removeTrack(track);
+          }
+          const stillLive = remoteScreenStreamRef.current
+            ?.getVideoTracks()
+            .some((t) => t.id !== track.id && t.readyState === "live");
+          attachRemoteScreenStream();
+          if (stillLive) {
+            updateDebug({ remoteTracks: countLiveRemoteTracks() });
+            return;
+          }
+          remoteScreenActiveRef.current = false;
+          remoteScreenStreamIdRef.current = null;
+          remoteScreenTrackIdRef.current = null;
+          setRemoteScreenSharing(false);
+          updateDebug({ remoteTracks: countLiveRemoteTracks(), screenActive: false });
+        };
+        // `mute` is transient (packet loss / temporary encoder pause) and must
+        // not tear the layout down; re-attach when frames resume.
+        track.onmute = () => debugLog("[WebRTC] remote screen track muted", track.id);
+        track.onunmute = () => {
+          debugLog("[WebRTC] remote screen track unmuted", track.id);
+          remoteScreenActiveRef.current = true;
+          attachRemoteScreenStream();
+          setRemoteScreenSharing(true);
+        };
+        attachRemoteScreenStream();
+        setRemoteScreenSharing(true);
+      } else {
+        cameraStream
+          .getVideoTracks()
+          .filter((t) => t.id !== track.id && t.readyState !== "live")
+          .forEach((dead) => cameraStream.removeTrack(dead));
+        if (!cameraStream.getVideoTracks().some((t) => t.id === track.id)) {
+          cameraStream.addTrack(track);
+        }
+        if (!remoteCameraStreamIdRef.current && incomingStreamId) {
+          remoteCameraStreamIdRef.current = incomingStreamId;
+        }
+        track.onended = () => {
+          if (remoteCameraStreamRef.current) {
+            remoteCameraStreamRef.current.removeTrack(track);
+          }
+          attachRemoteCameraStream();
+          updateDebug({ remoteTracks: countLiveRemoteTracks() });
+        };
+        attachRemoteCameraStream();
+      }
+
+      updateDebug({
+        remoteTracks: countLiveRemoteTracks(),
+        screenActive: remoteScreenActiveRef.current,
+      });
+      setPeerConnected(true);
+    };
+
+    pc.onicecandidateerror = (ev) => {
+      if (ev?.errorCode === 701) return;
+      const message = `${ev?.errorCode || "ICE"} ${ev?.errorText || ""}`.trim();
+      updateDebug({ lastError: message });
+      debugLog("[WebRTC] ICE candidate error:", message, ev?.url);
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate || wsRef.current?.readyState !== WebSocket.OPEN) return;
+      if (remotePeerIdRef.current) {
+        debugLog("[Signal] send ice-candidate", { to: remotePeerIdRef.current, type: ev.candidate.type });
+        wsRef.current.send(
+          JSON.stringify({ type: "ice-candidate", candidate: ev.candidate, to: remotePeerIdRef.current })
+        );
+      } else {
+        debugLog("[Signal] queue ice-candidate (no peer yet)", { type: ev.candidate.type });
+        pendingOutgoingCandidatesRef.current.push(ev.candidate);
+      }
+    };
+
+    pc.onsignalingstatechange = () => {
+      updateDebug({ signaling: pc.signalingState });
+      if (
+        !handlingOfferRef.current &&
+        pc.signalingState === "stable" &&
+        pendingRenegotiationRef.current &&
+        remotePeerIdRef.current
+      ) {
+        pendingRenegotiationRef.current = false;
+        renegotiate();
+      }
+    };
+
+    pc.onnegotiationneeded = () => {
+      // An offer is already being prepared and will include the local change
+      // that triggered this event, so do not queue a duplicate offer.
+      if (makingOfferRef.current) return;
+      // Never start an offer while an incoming offer is being applied: doing so
+      // flips the signaling state and makes setRemoteDescription() throw, which
+      // used to drop the renegotiation that carries the screen track.
+      if (handlingOfferRef.current) {
+        pendingRenegotiationRef.current = true;
+        return;
+      }
+      if (remotePeerIdRef.current && pc.signalingState === "stable") {
+        renegotiate();
+      } else if (remotePeerIdRef.current) {
+        pendingRenegotiationRef.current = true;
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      debugLog("[WebRTC] connection state:", pc.connectionState, "(peer:", remotePeerIdRef.current, ")");
+      updateDebug({ connection: pc.connectionState, signaling: pc.signalingState });
+      if (pc.connectionState === "failed" && remotePeerIdRef.current && wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
+          pc.restartIce?.();
+        } catch {}
+        renegotiate();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      debugLog("[WebRTC] ICE connection state:", pc.iceConnectionState, "(peer:", remotePeerIdRef.current, ")");
+      updateDebug({ ice: pc.iceConnectionState });
+      if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
+        setPeerConnected(true);
+      } else if (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") {
+        setPeerConnected(false);
+      }
+    };
+
+    return pc;
   }
 
   // ── WebSocket ──
   function connectWs() {
-    // Close any previous socket first so re-joining (or a double "Join Video"
-    // click) can never leave two live connections for the same room — each
-    // would otherwise receive its own copy of every broadcast.
+    clearReconnectTimer();
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
-      try { wsRef.current.close(); } catch {}
+      const oldWs = wsRef.current;
+      oldWs.onclose = null;
+      try { oldWs.close(); } catch {}
       wsRef.current = null;
     }
+
     const token = localStorage.getItem("token");
+    setWsStatus(reconnectAttemptRef.current > 0 ? "reconnecting" : "connecting");
     const ws = new WebSocket(api.classroomWsUrl(liveSessionId, token));
     wsRef.current = ws;
+
+    ws.onopen = () => {
+      debugLog("[WS] open", { url: ws.url, attempt: reconnectAttemptRef.current });
+      reconnectAttemptRef.current = 0;
+      setWsStatus("connected");
+      if (localStreamRef.current) {
+        ws.send(
+          JSON.stringify({
+            type: "camera_info",
+            stream_id: localStreamRef.current.id,
+            audio_enabled: !audioMuted,
+            video_enabled: !videoMuted,
+          })
+        );
+      }
+      if (screenShareStreamRef.current && screenTrackRef.current?.readyState === "live") {
+        ws.send(
+          JSON.stringify({
+            type: "screen_share_started",
+            active: true,
+            streamId: screenShareStreamRef.current.id,
+            stream_id: screenShareStreamRef.current.id,
+            track_id: screenTrackRef.current.id,
+          })
+        );
+      }
+    };
 
     ws.onmessage = async (e) => {
       const data = JSON.parse(e.data);
 
       if (data.type === "joined") {
-        console.log("[Signal] joined room:", data.room_id, "peers:", data.peers);
-        setClassStarted(data.is_teacher || classStarted);
+        debugLog("[Signal] joined room:", data.room_id, "peers:", data.peers);
+        const curSession = sessionRef.current;
+        if (curSession?.status === "live") setClassStarted(true);
+        if (data.class_started_at) {
+          const startedMs = Date.parse(data.class_started_at);
+          if (!Number.isNaN(startedMs)) classStartedAtRef.current = startedMs;
+        }
+        setRemoteRecordingStatus(data.recording_status || "idle");
+        if (typeof data.snapshot_count === "number") setSnapshotCount(data.snapshot_count);
+
         const peers = (data.peers || []).filter((p) => p !== data.user_id);
-        if (pcRef.current && peers.length > 0 && !remotePeerIdRef.current) {
-          console.log("[Signal] I am the offerer (peer present at join):", peers[0]);
-          createOfferTo(peers[0]);
+        const peerId = peers[0] || null;
+
+        if (peerId && data.camera_streams?.[peerId]) {
+          remoteCameraStreamIdRef.current = data.camera_streams[peerId];
+        }
+        const activeShare = (data.screen_shares || []).find(
+          (s) => s.active && s.from && s.from !== data.user_id
+        );
+        if (activeShare) {
+          remoteScreenActiveRef.current = true;
+          remoteScreenStreamIdRef.current = activeShare.stream_id || null;
+          remoteScreenTrackIdRef.current = activeShare.track_id || null;
+          setRemoteScreenSharing(true);
+          updateDebug({ screenActive: true });
         } else {
-          console.log("[Signal] waiting for incoming offer from the peer who joins after me");
+          remoteScreenActiveRef.current = false;
+          setRemoteScreenSharing(false);
+          updateDebug({ screenActive: false });
+        }
+
+        if (pcRef.current && peerId) {
+          if (pcRef.current.connectionState !== "connected" && pcRef.current.connectionState !== "completed") {
+            if (remotePeerIdRef.current) {
+              createPeerConnection();
+            }
+            createOfferTo(peerId);
+          } else {
+            remotePeerIdRef.current = peerId;
+            flushPendingRenegotiation();
+          }
         }
       } else if (data.type === "peer_joined") {
-        console.log("[Signal] peer_joined:", data.peer_id, data.peer_name);
+        debugLog("[Signal] peer_joined:", data.peer_id, data.peer_name);
+        if (
+          pcRef.current &&
+          remotePeerIdRef.current &&
+          (remotePeerIdRef.current !== data.peer_id || pcRef.current.connectionState === "failed")
+        ) {
+          createPeerConnection();
+        }
         remotePeerIdRef.current = data.peer_id;
         flushOutgoingCandidates();
-        // IMPORTANT: do NOT create an offer here. Exactly one peer must be the
-        // offerer — the peer that joins a non-empty room (its "joined" message
-        // has a non-empty peers list) creates the offer; everyone else waits for
-        // the incoming offer and answers it. If both sides create offers
-        // (signaling glare), the rollback path leaves each side's local/remote
-        // SDPs pointing at offers the other side already discarded, so the
-        // negotiation never matches and the call never connects — even on the
-        // same local network.
+        if (localStreamRef.current) {
+          ws.send(
+            JSON.stringify({
+              type: "camera_info",
+              stream_id: localStreamRef.current.id,
+            })
+          );
+        }
+        if (screenShareStreamRef.current && screenTrackRef.current?.readyState === "live") {
+          ws.send(
+            JSON.stringify({
+              type: "screen_share_started",
+              active: true,
+              streamId: screenShareStreamRef.current.id,
+              stream_id: screenShareStreamRef.current.id,
+              track_id: screenTrackRef.current.id,
+            })
+          );
+        }
+        // The existing peer must offer so a late joiner receives every local
+        // m-line (camera plus an already-active screen share), not just the
+        // tracks present when the learner created its own offer.
+        if (!pcRef.current && inCallRef.current) createPeerConnection();
+        if (pcRef.current) createOfferTo(data.peer_id);
       } else if (data.type === "peer_left") {
-        console.log("[Signal] peer_left:", data.peer_id);
+        debugLog("[Signal] peer_left:", data.peer_id);
         setPeerConnected(false);
+        setRemoteScreenSharing(false);
+        setScreenPlayBlocked(false);
+        setCameraPlayBlocked(false);
+        updateDebug({ remoteTracks: 0, screenActive: false, connection: "closed" });
         remotePeerIdRef.current = null;
+        remoteCameraStreamIdRef.current = null;
+        remoteScreenStreamIdRef.current = null;
+        remoteScreenTrackIdRef.current = null;
+        remoteScreenActiveRef.current = false;
         pendingCandidatesRef.current = [];
         pendingOutgoingCandidatesRef.current = [];
+        if (inCallRef.current && !intentionalHangupRef.current) {
+          createPeerConnection();
+        }
+      } else if (data.type === "camera_info") {
+        if (data.stream_id) {
+          remoteCameraStreamIdRef.current = data.stream_id;
+          reconcileRemoteVideoTracks();
+        }
       } else if (data.type === "offer") {
-        console.log("[Signal] received offer from", data.from);
+        const pc = pcRef.current;
+        debugLog("[Signal] received offer from", data.from, {
+          camera_stream_id: data.camera_stream_id,
+          screen_stream_id: data.screen_stream_id,
+          screen_track_id: data.screen_track_id,
+        });
+        if (!pc) return;
+
+        // "Polite peer" pattern: if both sides happen to create an offer at the
+        // same time (glare), the impolite peer ignores the incoming offer and
+        // keeps its own, while the polite peer rolls back and answers.
+        const polite = String(user?.id || "") < String(data.from || "");
+        const offerCollision = makingOfferRef.current || pc.signalingState !== "stable";
+        ignoreOfferRef.current = !polite && offerCollision;
+        if (ignoreOfferRef.current) {
+          console.warn("[WebRTC] ignoring colliding offer (impolite peer)");
+          return;
+        }
+
+        const screenStreamId = data.screen_stream_id || data.streamId || null;
+        if (data.camera_stream_id) remoteCameraStreamIdRef.current = data.camera_stream_id;
+        if (screenStreamId) {
+          remoteScreenStreamIdRef.current = screenStreamId;
+          remoteScreenTrackIdRef.current = data.screen_track_id || data.track_id || null;
+          remoteScreenActiveRef.current = true;
+          setRemoteScreenSharing(true);
+        }
         remotePeerIdRef.current = data.from;
         flushOutgoingCandidates();
-        if (pcRef.current) {
-          if (pcRef.current.signalingState === "have-local-offer") {
-            await pcRef.current.setLocalDescription({ type: "rollback" });
+        handlingOfferRef.current = true;
+        // If we had to roll back our own offer, the local changes it carried
+        // (e.g. a newly added screen track) still need to be negotiated, so
+        // re-offer them once this answer/offer exchange settles.
+        if (offerCollision) pendingRenegotiationRef.current = true;
+        try {
+          if (pc.signalingState === "have-local-offer") {
+            await pc.setLocalDescription({ type: "rollback" });
           }
-          await pcRef.current.setRemoteDescription(new RTCSessionDescription(data.sdp));
-          console.log("[WebRTC] remote description set (offer)");
+          await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
           flushPendingCandidates();
-          console.log("[WebRTC] creating answer for", data.from);
-          const answer = await pcRef.current.createAnswer();
-          await pcRef.current.setLocalDescription(answer);
-          console.log("[Signal] sending answer via signaling to", data.from);
-          ws.send(JSON.stringify({ type: "answer", sdp: pcRef.current.localDescription, to: data.from }));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          debugLog("[Signal] sending answer to", data.from, signalingStreamPayload());
+          ws.send(
+            JSON.stringify({
+              type: "answer",
+              sdp: pc.localDescription,
+              to: data.from,
+              ...signalingStreamPayload(),
+            })
+          );
+          reconcileRemoteVideoTracks();
+        } catch (err) {
+          console.error("[WebRTC] failed to handle offer:", err);
+        } finally {
+          handlingOfferRef.current = false;
+          flushPendingRenegotiation();
         }
       } else if (data.type === "answer") {
-        console.log("[Signal] received answer from", data.from);
-        if (pcRef.current) {
-          await pcRef.current.setRemoteDescription(new RTCSessionDescription(data.sdp));
-          console.log("[WebRTC] remote description set (answer)");
-          flushPendingCandidates();
+        debugLog("[Signal] received answer from", data.from, {
+          camera_stream_id: data.camera_stream_id,
+          screen_stream_id: data.screen_stream_id,
+          screen_track_id: data.screen_track_id,
+        });
+        if (data.camera_stream_id) remoteCameraStreamIdRef.current = data.camera_stream_id;
+        const screenStreamId = data.screen_stream_id || data.streamId || null;
+        if (screenStreamId) {
+          remoteScreenStreamIdRef.current = screenStreamId;
+          remoteScreenTrackIdRef.current = data.screen_track_id || data.track_id || null;
+          remoteScreenActiveRef.current = true;
+          setRemoteScreenSharing(true);
         }
+        if (pcRef.current && pcRef.current.signalingState === "have-local-offer") {
+          try {
+            await pcRef.current.setRemoteDescription(new RTCSessionDescription(data.sdp));
+            flushPendingCandidates();
+            reconcileRemoteVideoTracks();
+          } catch (err) {
+            console.error("[WebRTC] failed to handle answer:", err);
+          }
+        }
+        flushPendingRenegotiation();
       } else if (data.type === "ice-candidate" && data.candidate) {
-        console.log("[Signal] received remote ICE candidate from", data.from);
+        debugLog("[Signal] received ice-candidate", {
+          from: data.from,
+          type: data.candidate?.type || data.candidate?.candidate?.split(" ")?.[7],
+        });
         if (pcRef.current && pcRef.current.remoteDescription) {
-          console.log("[WebRTC] adding ICE candidate");
-          await pcRef.current.addIceCandidate(new RTCIceCandidate(data.candidate));
+          await pcRef.current.addIceCandidate(new RTCIceCandidate(data.candidate)).catch((err) => {
+            debugLog("[WebRTC] addIceCandidate failed", err?.name, err?.message);
+          });
         } else {
-          console.log("[WebRTC] queueing ICE candidate until remote description set");
+          debugLog("[Signal] queue remote ice-candidate (no remoteDescription yet)");
           pendingCandidatesRef.current.push(data.candidate);
         }
       } else if (data.type === "chat_message") {
         setChatMessages((prev) => {
-          // The message was already optimistically added when the sender hit
-          // Send. Match it back by client_id so the server echo replaces the
-          // placeholder instead of duplicating it. For everyone else the echo
-          // has no matching local entry, so it is simply appended once.
           const idx = prev.findIndex((m) => m.client_id && m.client_id === data.client_id);
           if (idx !== -1) {
             const next = [...prev];
@@ -561,146 +1518,203 @@ export default function LiveClassroom() {
         });
       } else if (data.type === "raise_hand") {
         setRaisedHands((prev) => {
-          if (data.raised) return [...prev, { id: data.from, name: data.from_name }];
+          if (data.raised) {
+            if (prev.some((h) => h.id === data.from)) return prev;
+            return [...prev, { id: data.from, name: data.from_name }];
+          }
           return prev.filter((h) => h.id !== data.from);
         });
-      } else if (data.type === "screen_share") {
-        if (remotePeerIdRef.current && data.from === remotePeerIdRef.current) {
-          setRemoteScreenSharing(!!data.active);
-          if (!data.active) {
-            // Stop only the screen video track; the audio track is shared with
-            // the camera stream and must keep playing.
+      } else if (
+        data.type === "screen_share" ||
+        data.type === "screen_share_started" ||
+        data.type === "screen_share_stopped"
+      ) {
+        if (!remotePeerIdRef.current || data.from === remotePeerIdRef.current) {
+          const active =
+            data.type === "screen_share_started"
+              ? true
+              : data.type === "screen_share_stopped"
+              ? false
+              : !!data.active;
+          const streamId = data.stream_id || data.streamId || null;
+          const trackId = data.track_id || data.trackId || null;
+          debugLog("[Signal] remote screen state:", { active, streamId, trackId, type: data.type });
+          remoteScreenActiveRef.current = active;
+          updateDebug({ screenActive: active });
+          if (active) {
+            if (streamId) remoteScreenStreamIdRef.current = streamId;
+            if (trackId) remoteScreenTrackIdRef.current = trackId;
+            setRemoteScreenSharing(true);
+            reconcileRemoteVideoTracks();
+          } else {
+            remoteScreenStreamIdRef.current = null;
+            remoteScreenTrackIdRef.current = null;
+            setRemoteScreenSharing(false);
+            setScreenPlayBlocked(false);
             if (remoteScreenStreamRef.current) {
-              remoteScreenStreamRef.current.getVideoTracks().forEach((t) => t.stop());
-              remoteScreenStreamRef.current = new MediaStream();
+              remoteScreenStreamRef.current.getVideoTracks().forEach((t) => {
+                remoteScreenStreamRef.current.removeTrack(t);
+              });
             }
-            if (remoteScreenVideoRef.current) remoteScreenVideoRef.current.srcObject = null;
+            if (remoteScreenVideoRef.current) {
+              remoteScreenVideoRef.current.srcObject = null;
+            }
           }
+        }
+      } else if (data.type === "snapshot_captured") {
+        if (typeof data.snapshot_count === "number") {
+          setSnapshotCount(data.snapshot_count);
+        } else {
+          setSnapshotCount((c) => c + 1);
         }
       } else if (data.type === "class_started") {
         setClassStarted(true);
       } else if (data.type === "class_ended") {
+        sessionEndedRef.current = true;
         setClassStarted(false);
         const message = data.message || "The teacher has ended this class.";
+        const curSession = sessionRef.current;
         hangup();
-        const isStudent = session?.my_role === "student";
+        const isStudent = curSession?.my_role === "student";
         navigate("/hub", {
           state: {
             endedMessage: message,
             rateSession: isStudent
               ? {
                   id: liveSessionId,
-                  skill: session?.skill,
-                  teacherName: session?.other_user?.name,
+                  skill: curSession?.skill,
+                  teacherName: curSession?.other_user?.name,
                 }
               : null,
           },
         });
       } else if (data.type === "recording_status") {
-        console.log("[Classroom] recording_status:", data.recording_status);
+        setRemoteRecordingStatus(data.recording_status || "idle");
+        if (data.has_recording) {
+          setSession((s) => (s ? { ...s, has_recording: true } : s));
+        }
       } else if (data.type === "wb_draw" || data.type === "wb_erase" || data.type === "wb_clear" || data.type === "wb_undo") {
         if (window.__wb_handler) window.__wb_handler(data);
       }
     };
 
-    ws.onclose = () => { setPeerConnected(false); };
+    ws.onerror = (ev) => {
+      debugLog("[WS] error", ev?.message || ev?.type || "unknown");
+    };
+
+    ws.onclose = (ev) => {
+      if (wsRef.current !== ws) return;
+      setPeerConnected(false);
+      // 4001 = missing/invalid/expired token or unknown user. Retrying with the
+      // same token can never succeed, so treat it as terminal like 4000/4003/4004.
+      const terminal = ev.code === 4000 || ev.code === 4001 || ev.code === 4003 || ev.code === 4004;
+      debugLog("[WS] closed", {
+        code: ev.code,
+        reason: ev.reason,
+        wasClean: ev.wasClean,
+        terminal,
+        intentional: intentionalHangupRef.current,
+        inCall: inCallRef.current,
+      });
+      if (terminal) {
+        sessionEndedRef.current = true;
+        setWsStatus("disconnected");
+        return;
+      }
+      if (!intentionalHangupRef.current && !sessionEndedRef.current && inCallRef.current) {
+        const attempt = reconnectAttemptRef.current + 1;
+        reconnectAttemptRef.current = attempt;
+        const delay = Math.min(10000, 1500 * Math.pow(1.6, attempt - 1));
+        debugLog("[WS] reconnecting", { attempt, delay });
+        setWsStatus("reconnecting");
+        reconnectTimerRef.current = setTimeout(() => {
+          if (!intentionalHangupRef.current && !sessionEndedRef.current && inCallRef.current) {
+            connectWs();
+          }
+        }, delay);
+      } else {
+        setWsStatus("disconnected");
+      }
+    };
   }
 
   // ── WebRTC ──
   async function joinCall() {
-    if (!window.isSecureContext) {
-      alert("Camera access requires HTTPS. Please use https:// or localhost.");
+    if (inCallRef.current) return;
+    if (typeof RTCPeerConnection === "undefined") {
+      setMediaNotice({
+        type: "error",
+        text: "This browser cannot join the live video session. Please use a recent Chrome, Edge, or Safari build.",
+      });
       return;
     }
-    if (!navigator.mediaDevices?.getUserMedia) {
-      alert("Your browser does not support camera access.");
-      return;
-    }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 480 } });
-      localStreamRef.current = stream;
 
-      const pc = new RTCPeerConnection(ICE_SERVERS);
-      pcRef.current = pc;
-      remoteCameraStreamRef.current = new MediaStream();
-      remoteScreenStreamRef.current = new MediaStream();
-      renegotiatingRef.current = false;
-      stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+    intentionalHangupRef.current = false;
+    setMediaNotice(null);
 
-      pc.ontrack = (ev) => {
-        const track = ev.track;
-        const cameraStream = remoteCameraStreamRef.current;
-        const screenStream = remoteScreenStreamRef.current;
+    const secureContext = Boolean(window.isSecureContext);
+    const canCaptureMedia = Boolean(secureContext && navigator.mediaDevices?.getUserMedia);
+    let stream = null;
 
-        if (track.kind === "video") {
-          // The first video track to arrive is the peer's camera; any additional
-          // video track is their screen share.
-          if (cameraStream.getVideoTracks().length === 0) {
-            cameraStream.addTrack(track);
-            attachRemoteCameraStream();
-          } else {
-            screenStream.addTrack(track);
-            if (remoteScreenVideoRef.current) remoteScreenVideoRef.current.srcObject = screenStream;
+    if (canCaptureMedia) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 480 } });
+      } catch (err) {
+        if (err.name === "NotFoundError" || err.name === "OverconstrainedError") {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            setMediaNotice({ type: "info", text: "No camera detected — joined with microphone audio only." });
+          } catch (audioErr) {
+            setMediaNotice({
+              type: "info",
+              text: `Media devices unavailable (${audioErr.message}) — joined in view-only mode.`,
+            });
           }
-        } else if (track.kind === "audio") {
-          // Keep audio in both streams so it plays whether the camera or the
-          // screen is shown as the main view.
-          cameraStream.addTrack(track);
-          screenStream.addTrack(track);
-        }
-        setPeerConnected(true);
-        if (classStarted && isTeacher) startRecording();
-      };
-
-      pc.onicecandidate = (ev) => {
-        if (!ev.candidate || wsRef.current?.readyState !== WebSocket.OPEN) return;
-        if (remotePeerIdRef.current) {
-          console.log("[WebRTC] sending ICE candidate to", remotePeerIdRef.current);
-          wsRef.current.send(JSON.stringify({ type: "ice-candidate", candidate: ev.candidate, to: remotePeerIdRef.current }));
+        } else if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
+          setMediaNotice({
+            type: "info",
+            text: "Camera/microphone permission was denied — joined in receive-only mode so you can still view the session. Enable permissions in your browser bar to broadcast.",
+          });
         } else {
-          console.log("[WebRTC] queueing ICE candidate (peer not known yet)");
-          pendingOutgoingCandidatesRef.current.push(ev.candidate);
+          setMediaNotice({ type: "info", text: `Could not start camera (${err.message}) — joined in view-only mode.` });
         }
-      };
-
-      pc.onnegotiationneeded = () => {
-        if (remotePeerIdRef.current && pc.signalingState === "stable") {
-          renegotiate();
-        }
-      };
-
-      pc.onconnectionstatechange = () => {
-        console.log("[WebRTC] connection state:", pc.connectionState, "(peer:", remotePeerIdRef.current, ")");
-      };
-
-      pc.oniceconnectionstatechange = () => {
-        console.log("[WebRTC] ICE connection state:", pc.iceConnectionState, "(peer:", remotePeerIdRef.current, ")");
-        if (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed") {
-          setPeerConnected(true);
-        } else if (pc.iceConnectionState === "disconnected" || pc.iceConnectionState === "failed") {
-          setPeerConnected(false);
-        }
-      };
-
-      // Connect the signaling socket; the offer/answer role is decided when the
-      // "joined" message arrives (offerer = the peer that joins a non-empty room).
-      connectWs();
-      setInCall(true);
-    } catch (err) {
-      if (err.name === "NotAllowedError") {
-        alert("Camera permission was denied. Please allow camera access in your browser settings and try again.");
-      } else if (err.name === "NotFoundError") {
-        alert("No camera found. Please connect a camera and try again.");
-      } else {
-        alert("Could not start camera: " + err.message);
       }
+    } else {
+      setMediaNotice({
+        type: "info",
+        text: secureContext
+          ? "Camera/microphone access is unavailable in this browser — joined in view-only mode."
+          : "Camera/microphone requires HTTPS or localhost. Joined in view-only mode so you can still watch the shared screen.",
+      });
     }
+
+    localStreamRef.current = stream;
+    setAudioMuted(!stream || stream.getAudioTracks().length === 0);
+    setVideoMuted(!stream || stream.getVideoTracks().length === 0);
+    updateDebug({
+      secure: secureContext,
+      mediaDevices: Boolean(navigator.mediaDevices?.getUserMedia),
+      inCall: true,
+      lastError: "",
+    });
+
+    inCallRef.current = true;
+    createPeerConnection();
+    connectWs();
+    setInCall(true);
   }
 
   function hangup() {
+    intentionalHangupRef.current = true;
+    inCallRef.current = false;
+    clearReconnectTimer();
+    clearSnapshotTimers();
+
     if (wsRef.current) {
-      try { wsRef.current.send(JSON.stringify({ type: "end_call" })); } catch {}
-      wsRef.current.close();
+      const ws = wsRef.current;
+      ws.onclose = null;
+      try { ws.send(JSON.stringify({ type: "end_call" })); } catch {}
+      try { ws.close(); } catch {}
       wsRef.current = null;
     }
     if (pcRef.current) { pcRef.current.close(); pcRef.current = null; }
@@ -708,85 +1722,370 @@ export default function LiveClassroom() {
     if (screenShareStreamRef.current) { screenShareStreamRef.current.getTracks().forEach((t) => t.stop()); screenShareStreamRef.current = null; }
     if (screenTrackRef.current) screenTrackRef.current.onended = null;
     screenTrackRef.current = null;
+    screenAudioTrackRef.current = null;
+    screenSendersRef.current = [];
     remoteCameraStreamRef.current = null;
     remoteScreenStreamRef.current = null;
+    remoteAudioStreamRef.current = null;
+    remoteCameraStreamIdRef.current = null;
+    remoteScreenStreamIdRef.current = null;
+    remoteScreenTrackIdRef.current = null;
+    remoteScreenActiveRef.current = false;
     if (localVideoRef.current) localVideoRef.current.srcObject = null;
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
     if (remoteScreenVideoRef.current) remoteScreenVideoRef.current.srcObject = null;
     if (localScreenVideoRef.current) localScreenVideoRef.current.srcObject = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
     remotePeerIdRef.current = null;
     pendingCandidatesRef.current = [];
     pendingOutgoingCandidatesRef.current = [];
     renegotiatingRef.current = false;
+    pendingRenegotiationRef.current = false;
+    setWsStatus("disconnected");
     setScreenSharing(false);
     setRemoteScreenSharing(false);
+    setScreenPlayBlocked(false);
+    setCameraPlayBlocked(false);
     setInCall(false);
     setPeerConnected(false);
+    updateDebug({
+      inCall: false,
+      pc: false,
+      signaling: "closed",
+      ice: "new",
+      connection: "new",
+      remoteTracks: 0,
+      screenActive: false,
+    });
   }
 
   function toggleAudio() {
     if (!localStreamRef.current) return;
-    localStreamRef.current.getAudioTracks().forEach((t) => { t.enabled = !t.enabled; });
+    const tracks = localStreamRef.current.getAudioTracks();
+    if (!tracks.length) return;
+    const nextMuted = !audioMuted;
+    tracks.forEach((t) => { t.enabled = !nextMuted; });
+    setAudioMuted(nextMuted);
   }
 
   function toggleVideo() {
     if (!localStreamRef.current) return;
-    localStreamRef.current.getVideoTracks().forEach((t) => { t.enabled = !t.enabled; });
+    const tracks = localStreamRef.current.getVideoTracks();
+    if (!tracks.length) return;
+    const nextMuted = !videoMuted;
+    tracks.forEach((t) => { t.enabled = !nextMuted; });
+    setVideoMuted(nextMuted);
   }
+
+  const captureScreenSnapshot = useCallback(
+    async (source = "manual", customLabel = "") => {
+      if (!isTeacher) return null;
+      if (screenSnapshotBusyRef.current) {
+        if (source === "manual") {
+          setMediaNotice({ type: "info", text: "A snapshot is already being captured — try again in a moment." });
+        }
+        return null;
+      }
+
+      const videoEl = screenSharing
+        ? localScreenVideoRef.current
+        : remoteScreenSharing
+        ? remoteScreenVideoRef.current
+        : null;
+      if (!videoEl || !videoEl.srcObject || videoEl.readyState < 2 || !videoEl.videoWidth) {
+        if (source === "manual") {
+          setMediaNotice({ type: "info", text: "Shared screen video is still initializing — try snapshot again in a moment." });
+        }
+        return null;
+      }
+
+      screenSnapshotBusyRef.current = true;
+      setCapturingSnapshot(true);
+      try {
+        const maxW = 1280;
+        const scale = videoEl.videoWidth > maxW ? maxW / videoEl.videoWidth : 1;
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(videoEl.videoWidth * scale));
+        canvas.height = Math.max(1, Math.round(videoEl.videoHeight * scale));
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+
+        if (source !== "manual") {
+          const sample = document.createElement("canvas");
+          sample.width = 32;
+          sample.height = 18;
+          const sampleCtx = sample.getContext("2d");
+          sampleCtx.drawImage(videoEl, 0, 0, sample.width, sample.height);
+          const signature = computeFrameSignature(sampleCtx.getImageData(0, 0, sample.width, sample.height).data);
+          if (framesAreNearlyIdentical(lastScreenSignatureRef.current, signature)) {
+            debugLog("[Snapshot] skipping near-identical screen frame");
+            return null;
+          }
+          lastScreenSignatureRef.current = signature;
+        }
+
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+        if (!blob) return null;
+
+        const offset = classStartedAtRef.current
+          ? Math.max(0, Math.round((Date.now() - classStartedAtRef.current) / 1000))
+          : null;
+
+        const fd = new FormData();
+        fd.append("file", blob, `snapshot_${Date.now()}.jpg`);
+        fd.append("source", source);
+        fd.append("type", "screen");
+        if (offset !== null) fd.append("offset_seconds", String(offset));
+        if (customLabel) fd.append("label", customLabel);
+
+        const res = await api.uploadScreenSnapshot(liveSessionId, fd);
+        debugLog("[Snapshot] screen snapshot saved:", {
+          offset_seconds: offset,
+          bytes: blob.size,
+          count: res?.snapshot_count,
+        });
+        if (typeof res?.snapshot_count === "number") {
+          setSnapshotCount(res.snapshot_count);
+        } else {
+          setSnapshotCount((c) => c + 1);
+        }
+        if (source === "manual") {
+          setMediaNotice({ type: "success", text: "Shared screen snapshot saved for Session Notes PDF." });
+        }
+        return res;
+      } catch (err) {
+        console.error("[Snapshot] screen snapshot failed:", err);
+        if (source === "manual") {
+          setMediaNotice({ type: "error", text: err.message || "Could not capture screen snapshot." });
+        }
+        return null;
+      } finally {
+        screenSnapshotBusyRef.current = false;
+        setCapturingSnapshot(false);
+      }
+    },
+    [isTeacher, liveSessionId, screenSharing, remoteScreenSharing]
+  );
+
+  const captureWhiteboardSnapshot = useCallback(
+    async (source = "auto") => {
+      if (!isTeacher) return null;
+      const whiteboard = whiteboardRef.current;
+      if (!whiteboard || typeof whiteboard.capturePng !== "function") return null;
+      if (!whiteboard.hasStrokes()) {
+        if (source === "manual") {
+          setMediaNotice({ type: "info", text: "Draw on the whiteboard before saving a snapshot." });
+        }
+        return null;
+      }
+
+      try {
+        const blob = await whiteboard.capturePng();
+        if (!blob) return null;
+
+        const offset = classStartedAtRef.current
+          ? Math.max(0, Math.round((Date.now() - classStartedAtRef.current) / 1000))
+          : null;
+
+        const fd = new FormData();
+        fd.append("file", blob, `whiteboard_${Date.now()}.png`);
+        fd.append("source", source);
+        fd.append("type", "whiteboard");
+        fd.append("label", "Whiteboard");
+        if (offset !== null) fd.append("offset_seconds", String(offset));
+
+        const res = await api.uploadScreenSnapshot(liveSessionId, fd);
+        lastWhiteboardStrokeCountRef.current = whiteboard.getStrokeCount();
+        debugLog("[Snapshot] whiteboard snapshot saved:", {
+          offset_seconds: offset,
+          bytes: blob.size,
+          count: res?.snapshot_count,
+        });
+        if (typeof res?.snapshot_count === "number") {
+          setSnapshotCount(res.snapshot_count);
+        }
+        return res;
+      } catch (err) {
+        console.error("[Snapshot] whiteboard snapshot failed:", err);
+        return null;
+      }
+    },
+    [isTeacher, liveSessionId]
+  );
+
+  useEffect(() => {
+    if (!isTeacher) return undefined;
+    if (!screenSharing && !remoteScreenSharing) {
+      clearSnapshotTimers();
+      return undefined;
+    }
+    clearSnapshotTimers();
+    lastScreenSignatureRef.current = null;
+    snapshotInitialTimerRef.current = setTimeout(() => {
+      captureScreenSnapshot("auto", "Screen Share Snapshot");
+    }, 1500);
+    snapshotTimerRef.current = setInterval(() => {
+      captureScreenSnapshot("auto", "Screen Share Snapshot");
+    }, 10000);
+    return () => clearSnapshotTimers();
+  }, [isTeacher, screenSharing, remoteScreenSharing, captureScreenSnapshot]);
+
+  useEffect(() => {
+    if (!isTeacher || !sessionIsLive) {
+      if (whiteboardTimerRef.current) {
+        clearInterval(whiteboardTimerRef.current);
+        whiteboardTimerRef.current = null;
+      }
+      return undefined;
+    }
+    whiteboardTimerRef.current = setInterval(() => {
+      const whiteboard = whiteboardRef.current;
+      if (!whiteboard) return;
+      const strokeCount = whiteboard.getStrokeCount();
+      if (strokeCount > 0 && strokeCount !== lastWhiteboardStrokeCountRef.current) {
+        captureWhiteboardSnapshot("auto");
+      }
+    }, 60000);
+    return () => {
+      if (whiteboardTimerRef.current) {
+        clearInterval(whiteboardTimerRef.current);
+        whiteboardTimerRef.current = null;
+      }
+    };
+  }, [isTeacher, sessionIsLive, captureWhiteboardSnapshot]);
 
   async function handleScreenShare() {
     if (screenSharing) {
       stopScreenShare();
       return;
     }
-    if (!navigator.mediaDevices?.getDisplayMedia) {
-      alert("Your browser does not support screen sharing.");
+    if (!canShareScreen) {
+      setMediaNotice({ type: "info", text: "Screen sharing is available on desktop browsers." });
       return;
     }
+
+    setMediaNotice(null);
+    let stream = null;
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: "always" }, audio: true });
+      } catch (constraintErr) {
+        if (constraintErr.name === "NotAllowedError" || constraintErr.name === "AbortError") {
+          throw constraintErr;
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      }
+
       const videoTrack = stream.getVideoTracks()[0];
       if (!videoTrack) {
         stream.getTracks().forEach((t) => t.stop());
+        setMediaNotice({ type: "error", text: "No screen video track was provided by the browser." });
         return;
       }
+
+      // Slides/code are text-heavy; "detail" disables motion-optimized
+      // downscaling so the learner can actually read the shared screen.
+      try { videoTrack.contentHint = "detail"; } catch {}
+
+      const audioTrack = stream.getAudioTracks()[0] || null;
       screenShareStreamRef.current = stream;
       screenTrackRef.current = videoTrack;
-      if (localScreenVideoRef.current) localScreenVideoRef.current.srcObject = stream;
-      // The browser's own "Stop sharing" bar on the shared tab/window ends this
-      // track; listen for it so we tear everything down the same way.
+      screenAudioTrackRef.current = audioTrack;
+
+      if (localScreenVideoRef.current) {
+        localScreenVideoRef.current.srcObject = stream;
+        localScreenVideoRef.current.play?.().catch(() => {});
+      }
+
       videoTrack.onended = () => stopScreenShare();
+
       if (pcRef.current) {
-        pcRef.current.addTrack(videoTrack, stream);
+        screenSendersRef.current = [];
+        screenSendersRef.current.push(pcRef.current.addTrack(videoTrack, stream));
+        applyScreenSenderParams(pcRef.current, videoTrack);
+        if (audioTrack) {
+          screenSendersRef.current.push(pcRef.current.addTrack(audioTrack, stream));
+        }
         renegotiate();
       }
+
       setScreenSharing(true);
+      setMainTab("screen");
+      updateDebug({ screenActive: true });
+
+      debugLog("[Signal] screen share started", { streamId: stream.id, trackId: videoTrack.id });
       if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: "screen_share", active: true }));
+        wsRef.current.send(
+          JSON.stringify({
+            type: "screen_share_started",
+            active: true,
+            streamId: stream.id,
+            stream_id: stream.id,
+            track_id: videoTrack.id,
+          })
+        );
       }
+
     } catch (err) {
-      if (err.name !== "AbortError" && err.name !== "NotAllowedError") {
-        alert("Could not share screen: " + err.message);
+      if (err.name === "NotAllowedError") {
+        setMediaNotice({ type: "info", text: "Screen sharing permission was denied or cancelled." });
+      } else if (err.name !== "AbortError") {
+        setMediaNotice({ type: "error", text: `Could not start screen sharing: ${err.message}` });
       }
     }
   }
 
   function stopScreenShare() {
+    clearSnapshotTimers();
     const track = screenTrackRef.current;
+    const audioTrack = screenAudioTrackRef.current;
     if (track) track.onended = null;
     const stream = screenShareStreamRef.current;
     if (stream) stream.getTracks().forEach((t) => t.stop());
     screenTrackRef.current = null;
+    screenAudioTrackRef.current = null;
     screenShareStreamRef.current = null;
-    if (pcRef.current && track) {
-      const sender = pcRef.current.getSenders().find((s) => s.track === track);
-      if (sender) pcRef.current.removeTrack(sender);
+
+    if (pcRef.current) {
+      const sendersToRemove = [...screenSendersRef.current];
+      if (sendersToRemove.length === 0 && (track || audioTrack)) {
+        pcRef.current.getSenders().forEach((s) => {
+          if (s.track === track || s.track === audioTrack) sendersToRemove.push(s);
+        });
+      }
+      sendersToRemove.forEach((sender) => {
+        try { pcRef.current.removeTrack(sender); } catch {}
+      });
+      screenSendersRef.current = [];
       renegotiate();
+    } else {
+      screenSendersRef.current = [];
     }
+
     if (localScreenVideoRef.current) localScreenVideoRef.current.srcObject = null;
     setScreenSharing(false);
+    updateDebug({ screenActive: remoteScreenActiveRef.current });
+
+    debugLog("[Signal] screen share stopped");
     if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "screen_share", active: false }));
+      wsRef.current.send(JSON.stringify({ type: "screen_share_stopped", active: false }));
+    }
+  }
+
+  async function handleToggleRecording() {
+    if (!isTeacher) return;
+    if (isRecording) {
+      await stopRecording();
+      const result = await uploadRecording(shareRecordingWithStudent);
+      if (result?.has_recording) {
+        setSession((s) => (s ? { ...s, has_recording: true } : s));
+        setMediaNotice({ type: "success", text: "Session recording stopped and saved." });
+      }
+    } else {
+      const ok = await startRecording();
+      if (ok) {
+        setMediaNotice({ type: "info", text: "Recording started (mixed classroom audio: microphone, participant, and shared screen)." });
+      }
     }
   }
 
@@ -819,24 +2118,46 @@ export default function LiveClassroom() {
     if (!session || !isTeacher) return;
     try {
       await api.updateLiveSessionStatus(liveSessionId, "live");
+      if (!classStartedAtRef.current) classStartedAtRef.current = Date.now();
       setClassStarted(true);
+      autoStartedRecRef.current = true;
+      const ok = await startRecording();
+      debugLog("[Recording] start-class recording result:", ok);
+      if (!ok) {
+        setMediaNotice({ type: "error", text: "Class started, but recording could not start." });
+      }
     } catch (err) {
-      alert(err.message);
+      setMediaNotice({ type: "error", text: err.message || "Could not start class." });
     }
   }
 
   async function handleEndClass() {
     if (!session || !isTeacher) return;
     setEndingClass(true);
+    clearSnapshotTimers();
+    if (whiteboardTimerRef.current) {
+      clearInterval(whiteboardTimerRef.current);
+      whiteboardTimerRef.current = null;
+    }
+    sessionEndedRef.current = true;
     try {
       try {
         await stopRecording();
-        const result = await uploadRecording();
+        const result = await uploadRecording(shareRecordingWithStudent);
         if (result?.has_recording) {
           setSession((s) => (s ? { ...s, has_recording: true } : s));
         }
       } catch (recErr) {
         console.error("[Recording] failed to save recording:", recErr);
+      }
+
+      try {
+        if (whiteboardRef.current?.hasStrokes()) {
+          const wbResult = await captureWhiteboardSnapshot("auto");
+          if (wbResult) debugLog("[Snapshot] final whiteboard snapshot uploaded before ending class");
+        }
+      } catch (wbErr) {
+        console.error("[Snapshot] final whiteboard capture failed:", wbErr);
       }
 
       // notify the other participant BEFORE closing our socket
@@ -848,7 +2169,8 @@ export default function LiveClassroom() {
       hangup();
       navigate("/hub", { state: { endedMessage: "Class ended. This session has been marked as completed." } });
     } catch (err) {
-      alert(err.message);
+      sessionEndedRef.current = false;
+      setMediaNotice({ type: "error", text: err.message || "Could not end class." });
     } finally {
       setEndingClass(false);
     }
@@ -893,20 +2215,31 @@ export default function LiveClassroom() {
 
   if (endedMessage) {
     return (
-      <div className="py-16 text-center">
-        <p className="section-title mb-2">{endedMessage}</p>
-        <p className="text-sm text-stone-500 dark:text-stone-400 mb-6">This classroom is closed and cannot be re-entered.</p>
-        <Link to="/hub" className="btn-primary inline-block">Back to Hub</Link>
+      <div className="py-16 text-center space-y-4">
+        <div>
+          <p className="section-title mb-2">{endedMessage}</p>
+          <p className="text-sm text-stone-500 dark:text-stone-400">This classroom is closed and cannot be re-entered.</p>
+        </div>
+        <div className="flex items-center justify-center gap-3">
+          <Link to={`/classroom/${liveSessionId}/notes`} className="btn-primary inline-block">
+            Session Notes & PDF
+          </Link>
+          <Link to="/hub" className="px-4 py-2 text-sm font-medium rounded-xl border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800">
+            Back to Hub
+          </Link>
+        </div>
       </div>
     );
   }
+
+  const showRecIndicator = isRecording || remoteRecordingStatus === "recording";
 
   return (
     <div className="space-y-4">
         {/* Header */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-3 min-w-0">
-            <h1 className="section-title">{session.skill}</h1>
+          <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+            <h1 className="section-title truncate">{session.title || session.skill}</h1>
             <span className={`text-xs font-medium px-2.5 py-1 rounded-full ${
               classStarted
                 ? "bg-mint-100 dark:bg-mint-900/30 text-mint-700 dark:text-mint-400"
@@ -914,11 +2247,42 @@ export default function LiveClassroom() {
             }`}>
               {classStarted ? "Live" : session.status}
             </span>
+            {showRecIndicator && (
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300">
+                <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+                {isRecording
+                  ? `REC ${formatRecordingDuration(recordingDuration)}`
+                  : "Recording"}
+              </span>
+            )}
+            {recordingStatus === "uploading" && (
+              <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">
+                Saving Recording...
+              </span>
+            )}
+            {wsStatus === "reconnecting" && (
+              <span className="inline-flex items-center gap-1 text-xs font-medium px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300">
+                <RefreshCw size={12} className="animate-spin" />
+                Reconnecting...
+              </span>
+            )}
+            {snapshotCount > 0 && (
+              <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-brand-50 dark:bg-brand-900/30 text-brand-700 dark:text-brand-300">
+                Snapshots: {snapshotCount}
+              </span>
+            )}
             <span className="hidden sm:inline text-xs text-stone-400 dark:text-stone-500">
               with {session.other_user?.name}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDebugOpen((open) => !open)}
+              className="lg:hidden text-xs font-medium px-3 py-1.5 rounded-lg border border-stone-300 dark:border-stone-600 text-stone-600 dark:text-stone-300"
+            >
+              {debugOpen ? "Hide Debug" : "Debug"}
+            </button>
             {isTeacher && !classStarted && session.status === "scheduled" && (
               <Button variant="success" size="sm" onClick={handleStartClass}>Start Class</Button>
             )}
@@ -930,7 +2294,7 @@ export default function LiveClassroom() {
                 to={`/classroom/${liveSessionId}/notes`}
                 className="text-xs font-medium text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 px-3 py-1.5 rounded-lg border border-brand-200 dark:border-brand-700"
               >
-                {session.ai_notes ? "View Notes" : "Session Notes"}
+                {session.has_notes ? "View Notes & PDF" : "Session Notes"}
               </Link>
             )}
             <Link to="/hub" className="text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium">
@@ -939,89 +2303,348 @@ export default function LiveClassroom() {
           </div>
         </div>
 
+        {(mediaNotice || recordingError) && (
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl text-xs border ${
+              (mediaNotice?.type === "error" || recordingError)
+                ? "bg-rose-50 dark:bg-rose-900/20 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"
+                : mediaNotice?.type === "success"
+                ? "bg-mint-50 dark:bg-mint-900/20 border-mint-200 dark:border-mint-800 text-mint-700 dark:text-mint-300"
+                : "bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{recordingError || mediaNotice?.text}</span>
+              {recordedBlobUrl && (
+                <a
+                  href={recordedBlobUrl}
+                  download={`SkillSphere_Recording_${liveSessionId}.webm`}
+                  className="underline font-semibold ml-1"
+                >
+                  Download Backup
+                </a>
+              )}
+            </div>
+            <button
+              onClick={() => {
+                setMediaNotice(null);
+                clearRecordingError();
+              }}
+              className="font-medium opacity-75 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {debugOpen && (
+          <div className="lg:hidden fixed top-16 right-3 z-[70] w-64 rounded-xl border border-stone-300 bg-white/95 p-3 text-[11px] shadow-xl backdrop-blur dark:border-stone-600 dark:bg-stone-900/95 dark:text-stone-200">
+            <div className="mb-1.5 flex items-center justify-between font-semibold">
+              <span>WebRTC Debug</span>
+              <button type="button" onClick={() => setDebugOpen(false)} className="text-stone-400">
+                Close
+              </button>
+            </div>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5">
+              <dt className="text-stone-500 dark:text-stone-400">Secure</dt>
+              <dd>{String(debugInfo.secure)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">mediaDevices</dt>
+              <dd>{String(debugInfo.mediaDevices)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">WebRTC</dt>
+              <dd>{String(debugInfo.webrtc)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">In call</dt>
+              <dd>{String(debugInfo.inCall)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">PC</dt>
+              <dd>{String(debugInfo.pc)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Signaling</dt>
+              <dd>{debugInfo.signaling}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">ICE</dt>
+              <dd>{debugInfo.ice}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Connection</dt>
+              <dd>{debugInfo.connection}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Remote tracks</dt>
+              <dd>{debugInfo.remoteTracks}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Screen active</dt>
+              <dd>{String(debugInfo.screenActive)}</dd>
+              {debugInfo.lastError && (
+                <>
+                  <dt className="text-stone-500 dark:text-stone-400">Last error</dt>
+                  <dd className="break-words text-rose-600 dark:text-rose-400">{debugInfo.lastError}</dd>
+                </>
+              )}
+            </dl>
+          </div>
+        )}
+
         {/* Main layout: video + sidebar */}
         <div className="flex flex-col gap-4 lg:grid lg:grid-cols-3 lg:gap-4 lg:h-[calc(100dvh-180px)]">
           {/* Left: Video + Whiteboard */}
           <div className="lg:col-span-2 flex flex-col gap-4 lg:min-h-0">
             {/* Video area */}
-            <div className={`bg-stone-900 rounded-2xl overflow-hidden relative ${
-              showScreenMain ? "flex-1 h-[50dvh] lg:h-auto lg:min-h-0" : "flex-shrink-0 h-[200px] lg:h-[240px]"
-            }`}>
+            <div
+              ref={videoStageRef}
+              className={`bg-stone-900 rounded-2xl overflow-hidden relative min-h-[220px] ${
+                showScreenMain
+                  ? "flex-1 h-[50dvh] lg:h-auto lg:min-h-0"
+                  : "flex-shrink-0 aspect-video lg:aspect-auto lg:h-[260px]"
+              }`}
+              style={{ touchAction: showScreenMain && zoom > 1 ? "none" : "manipulation" }}
+            >
+              <audio ref={attachRemoteAudio} autoPlay playsInline />
+
               {!inCall ? (
-                <div className="flex items-center justify-center gap-3 py-8">
+                <div className="flex flex-col items-center justify-center gap-3 h-full py-8 px-4 text-center">
                   <Button variant="success" onClick={joinCall}>
                     <Video size={18} />
                     Join Video
                   </Button>
+                  <p className="text-xs text-stone-400">
+                    Connect audio, camera, and real-time screen sharing
+                  </p>
                 </div>
               ) : (
                 <>
-                  {/* Remote camera — fills the area normally, becomes a corner thumbnail while sharing */}
-                  <video
-                    ref={remoteVideoRef}
-                    autoPlay
-                    playsInline
-                    muted={showScreenMain && remoteScreenSharing}
-                    className={showScreenMain
-                      ? "absolute top-3 left-3 rounded-xl border-2 border-white/20 bg-black w-24 h-16 sm:w-[140px] sm:h-[105px]"
-                      : "absolute inset-0 w-full h-full bg-black"}
-                    style={{ objectFit: showScreenMain ? "cover" : "contain" }}
-                  />
-                  {/* Remote screen share — the main view when the peer is sharing */}
+                  {/* Remote screen share — kept mounted without display:none so frames never freeze */}
                   <video
                     ref={attachRemoteScreenVideo}
                     autoPlay
                     playsInline
-                    muted={!(showScreenMain && remoteScreenSharing)}
-                    className={showScreenMain && remoteScreenSharing ? "absolute inset-0 w-full h-full bg-black" : "hidden"}
-                    style={{ objectFit: "contain" }}
+                    muted
+                    className={
+                      showScreenMain && remoteScreenSharing
+                        ? "absolute inset-0 w-full h-full bg-black z-10 opacity-100"
+                        : "absolute inset-0 w-full h-full opacity-0 pointer-events-none -z-10"
+                    }
+                    style={{
+                      objectFit: "contain",
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      transformOrigin: "center center",
+                    }}
                   />
-                  {/* Local screen share preview — the main view while I am sharing */}
+
+                  {showScreenMain && remoteScreenSharing && screenPlayBlocked && (
+                    <button
+                      type="button"
+                      onClick={resumeRemoteScreenPlayback}
+                      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/60 text-white text-sm font-medium"
+                    >
+                      <Maximize size={22} />
+                      Tap to view shared screen
+                    </button>
+                  )}
+
+                  {/* Local screen share preview — main view while I am sharing */}
                   <video
                     ref={attachLocalScreenVideo}
                     autoPlay
                     playsInline
                     muted
-                    className={showScreenMain && screenSharing ? "absolute inset-0 w-full h-full bg-black" : "hidden"}
-                    style={{ objectFit: "contain" }}
+                    className={
+                      showScreenMain && screenSharing
+                        ? "absolute inset-0 w-full h-full bg-black z-10 opacity-100"
+                        : "absolute inset-0 w-full h-full opacity-0 pointer-events-none -z-10"
+                    }
+                    style={{
+                      objectFit: "contain",
+                      transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+                      transformOrigin: "center center",
+                    }}
                   />
-                  {!peerConnected && (
-                    <div className="absolute inset-0 flex items-center justify-center">
+
+                  {/* Remote camera — fills area normally, corner thumbnail while sharing */}
+                  <video
+                    ref={attachRemoteCameraVideo}
+                    autoPlay
+                    playsInline
+                    muted
+                    className={showScreenMain
+                      ? "absolute top-3 left-3 rounded-xl border-2 border-white/25 bg-black w-24 h-16 sm:w-[140px] sm:h-[105px] z-20 shadow-lg"
+                      : "absolute inset-0 w-full h-full bg-black z-0"}
+                    style={{ objectFit: showScreenMain ? "cover" : "contain" }}
+                  />
+
+                  {!showScreenMain && cameraPlayBlocked && peerConnected && (
+                    <button
+                      type="button"
+                      onClick={resumeRemoteCameraPlayback}
+                      className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 bg-black/60 text-white text-sm font-medium"
+                    >
+                      <Video size={22} />
+                      Tap to view camera
+                    </button>
+                  )}
+
+                  {!peerConnected && !screenSharing && !remoteScreenSharing && (
+                    <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none">
                       <div className="text-center">
                         <Spinner size="lg" className="mx-auto mb-2" />
                         <span className="text-sm text-stone-400">Waiting for {session.other_user?.name}...</span>
                       </div>
                     </div>
                   )}
-                  <video ref={attachLocalVideo} autoPlay playsInline muted className="absolute bottom-3 right-3 rounded-xl border-2 border-white/20 bg-black w-24 h-16 sm:w-[140px] sm:h-[105px]" style={{ objectFit: "cover" }} />
-                  <div className="absolute bottom-3 left-3 flex gap-2">
-                    <button onClick={toggleAudio} className="bg-white/20 hover:bg-white/30 text-white rounded-xl px-3 py-1.5 text-xs transition">
-                      <Mic size={18} />
-                    </button>
-                    <button onClick={toggleVideo} className="bg-white/20 hover:bg-white/30 text-white rounded-xl px-3 py-1.5 text-xs transition">
-                      <Video size={18} />
-                    </button>
+
+                  {showScreenMain && (screenSharing || remoteScreenSharing) && (
+                    <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none">
+                      <span className="bg-black/70 backdrop-blur-sm text-white text-[11px] font-medium px-3 py-1 rounded-full border border-white/15">
+                        {screenSharing
+                          ? "You are sharing your screen"
+                          : `Viewing ${session.other_user?.name || "Teacher"}'s shared screen`}
+                      </span>
+                    </div>
+                  )}
+
+                  {showScreenMain && (screenSharing || remoteScreenSharing) && (
+                    <div className="absolute top-3 right-3 z-30 flex items-center gap-1.5">
+                      <button
+                        onClick={zoomOut}
+                        disabled={zoom <= 1}
+                        title="Zoom out"
+                        className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center rounded-xl bg-black/60 hover:bg-black/75 text-white transition disabled:opacity-40"
+                      >
+                        <ZoomOut size={16} />
+                      </button>
+                      <button
+                        onClick={zoomIn}
+                        disabled={zoom >= 4}
+                        title="Zoom in"
+                        className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center rounded-xl bg-black/60 hover:bg-black/75 text-white transition disabled:opacity-40"
+                      >
+                        <ZoomIn size={16} />
+                      </button>
+                      {zoom > 1 && (
+                        <button
+                          onClick={resetZoom}
+                          title="Reset zoom"
+                          className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center rounded-xl bg-black/60 hover:bg-black/75 text-white transition"
+                        >
+                          <RotateCcw size={16} />
+                        </button>
+                      )}
+                      <button
+                        onClick={toggleScreenFullscreen}
+                        title={isFullscreen ? "Exit fullscreen" : "View fullscreen"}
+                        className="min-w-[44px] min-h-[44px] sm:min-w-0 sm:min-h-0 flex items-center justify-center gap-1.5 rounded-xl bg-black/60 hover:bg-black/75 text-white text-xs font-medium px-3 transition"
+                      >
+                        {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
+                        <span className="hidden sm:inline">{isFullscreen ? "Exit" : "Fullscreen"}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <video
+                    ref={attachLocalVideo}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="absolute bottom-3 right-3 rounded-xl border-2 border-white/20 bg-black w-24 h-16 sm:w-[140px] sm:h-[105px] z-20 shadow-lg"
+                    style={{ objectFit: "cover" }}
+                  />
+
+                  {/* Controls overlay */}
+                  <div className="absolute bottom-3 left-3 right-28 sm:right-40 flex flex-wrap items-center gap-1.5 z-30 [&>button]:min-h-[44px] [&>button]:min-w-[44px] sm:[&>button]:min-h-0 sm:[&>button]:min-w-0">
                     <button
-                      onClick={handleScreenShare}
-                      title={screenSharing ? "Stop sharing your screen" : "Share your screen"}
-                      className={`rounded-xl px-3 py-1.5 text-xs transition font-medium flex items-center gap-1.5 ${
-                        screenSharing ? "bg-brand-500 text-white" : "bg-white/20 hover:bg-white/30 text-white"
+                      onClick={toggleAudio}
+                      title={audioMuted ? "Unmute microphone" : "Mute microphone"}
+                      className={`rounded-xl px-2.5 py-1.5 text-xs transition flex items-center gap-1 ${
+                        audioMuted
+                          ? "bg-rose-600/90 hover:bg-rose-600 text-white"
+                          : "bg-white/20 hover:bg-white/30 text-white"
                       }`}
                     >
-                      <ScreenShare size={18} />
-                      {screenSharing ? "Stop Sharing" : "Share Screen"}
+                      {audioMuted ? <MicOff size={16} /> : <Mic size={16} />}
+                    </button>
+                    <button
+                      onClick={toggleVideo}
+                      title={videoMuted ? "Turn camera on" : "Turn camera off"}
+                      className={`rounded-xl px-2.5 py-1.5 text-xs transition flex items-center gap-1 ${
+                        videoMuted
+                          ? "bg-rose-600/90 hover:bg-rose-600 text-white"
+                          : "bg-white/20 hover:bg-white/30 text-white"
+                      }`}
+                    >
+                      {videoMuted ? <VideoOff size={16} /> : <Video size={16} />}
+                    </button>
+                    {canShareScreen ? (
+                      <button
+                        onClick={handleScreenShare}
+                        title={screenSharing ? "Stop sharing your screen" : "Share entire screen, window, or tab"}
+                        className={`rounded-xl px-3 py-1.5 text-xs transition font-medium flex items-center gap-1.5 ${
+                          screenSharing ? "bg-brand-500 hover:bg-brand-600 text-white" : "bg-white/20 hover:bg-white/30 text-white"
+                        }`}
+                      >
+                        <ScreenShare size={16} />
+                        <span className="hidden sm:inline">{screenSharing ? "Stop Sharing" : "Share Screen"}</span>
+                      </button>
+                    ) : (
+                      <span
+                        title="Screen sharing is available on desktop browsers."
+                        className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] font-medium bg-white/10 text-white/70"
+                      >
+                        <Info size={15} className="shrink-0" />
+                        <span className="sm:hidden">Desktop only</span>
+                        <span className="hidden sm:inline">Screen sharing is available on desktop browsers.</span>
+                      </span>
+                    )}
+                    {isTeacher && screenSharing && (
+                      <button
+                        onClick={() => captureScreenSnapshot("manual")}
+                        disabled={capturingSnapshot}
+                        title="Capture screenshot of shared screen for Session Notes PDF"
+                        className="rounded-xl px-2.5 py-1.5 text-xs transition font-medium flex items-center gap-1.5 bg-emerald-600/90 hover:bg-emerald-600 text-white disabled:opacity-60"
+                      >
+                        <Camera size={16} />
+                        <span className="hidden sm:inline">
+                          {capturingSnapshot ? "Saving..." : "Snapshot"}
+                        </span>
+                      </button>
+                    )}
+                    {isTeacher && (
+                      <button
+                        onClick={handleToggleRecording}
+                        disabled={recordingStatus === "stopping" || recordingStatus === "uploading"}
+                        title={isRecording ? "Stop and save recording" : "Start session recording"}
+                        className={`rounded-xl px-2.5 py-1.5 text-xs transition font-medium flex items-center gap-1.5 disabled:opacity-60 ${
+                          isRecording
+                            ? "bg-rose-600 hover:bg-rose-700 text-white"
+                            : "bg-white/20 hover:bg-white/30 text-white"
+                        }`}
+                      >
+                        {isRecording ? <Square size={14} /> : <Circle size={14} className="fill-rose-400 text-rose-400" />}
+                        <span className="hidden md:inline">
+                          {isRecording ? "Stop Rec" : "Record"}
+                        </span>
+                      </button>
+                    )}
+                    {isTeacher && (
+                      <label
+                        title="Allow learner to view saved session recording"
+                        className="hidden xl:inline-flex items-center gap-1 bg-black/50 text-white/90 text-[11px] px-2 py-1.5 rounded-xl cursor-pointer select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={shareRecordingWithStudent}
+                          onChange={(e) => setShareRecordingWithStudent(e.target.checked)}
+                          className="accent-brand-500 rounded"
+                        />
+                        Share rec
+                      </label>
+                    )}
+                    <button
+                      onClick={toggleHand}
+                      className={`rounded-xl px-2.5 py-1.5 text-xs transition font-medium flex items-center gap-1 ${
+                        handRaised ? "bg-amber-500 text-white" : "bg-white/20 hover:bg-white/30 text-white"
+                      }`}
+                    >
+                      <Hand size={16} />
+                      <span className="hidden sm:inline">{handRaised ? "Lower" : "Hand"}</span>
                     </button>
                     <button onClick={hangup} className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl px-3 py-1.5 text-xs transition font-medium">
                       Leave
                     </button>
-                    <button onClick={toggleHand} className={`rounded-xl px-3 py-1.5 text-xs transition font-medium ${
-                      handRaised ? "bg-amber-500 text-white" : "bg-white/20 hover:bg-white/30 text-white"
-                    }`}>
-                      <Hand size={18} /> {handRaised ? "Lower" : "Hand"}
-                    </button>
                   </div>
-                  {peerConnected && (
-                    <div className="absolute top-3 right-3">
+                  {peerConnected && !showScreenMain && (
+                    <div className="absolute top-3 right-3 z-20">
                       <span className="bg-mint-500/80 text-white text-[10px] px-2 py-0.5 rounded-full">Connected</span>
                     </div>
                   )}
@@ -1039,7 +2662,7 @@ export default function LiveClassroom() {
                   <button
                     key={t.id}
                     onClick={() => setMainTab(t.id)}
-                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
+                    className={`inline-flex items-center px-3 py-1.5 min-h-[44px] text-xs font-medium rounded-lg transition-colors ${
                       mainTab === t.id
                         ? "bg-brand-500 text-white"
                         : "bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700"
@@ -1061,7 +2684,7 @@ export default function LiveClassroom() {
                 <button
                   key={p.id}
                   onClick={() => setActivePanel(p.id)}
-                  className={`flex-1 px-3 py-2 text-xs font-medium rounded-lg transition-colors ${
+                  className={`flex-1 inline-flex items-center justify-center px-3 py-2 min-h-[44px] text-xs font-medium rounded-lg transition-colors ${
                     activePanel === p.id
                       ? "bg-brand-500 text-white"
                       : "bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300 hover:bg-stone-200 dark:hover:bg-stone-700"
@@ -1078,7 +2701,7 @@ export default function LiveClassroom() {
             } ${
               activePanel === "wb" ? "flex" : "hidden lg:flex"
             }`}>
-              <Whiteboard wsRef={wsRef} isTeacher={isTeacher} />
+              <Whiteboard ref={whiteboardRef} wsRef={wsRef} isTeacher={isTeacher} />
             </div>
           </div>
 

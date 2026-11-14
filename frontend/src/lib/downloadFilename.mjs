@@ -39,6 +39,13 @@ export async function parsePdfResponse(res) {
     throw err;
   }
   const blob = await res.blob();
+  if (!blob || typeof blob.size !== "number" || blob.size === 0) {
+    throw new Error("Server returned an empty PDF");
+  }
+  const header = await blob.slice(0, 5).text();
+  if (header !== "%PDF-") {
+    throw new Error("Server returned invalid PDF content");
+  }
   return {
     blob,
     filename: filenameFromDisposition(res.headers.get("Content-Disposition")),

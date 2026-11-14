@@ -47,9 +47,9 @@ export default function ProtectedLayout() {
     <TitleContext.Provider value={setTitle}>
       <div className="min-h-screen dark:text-stone-100" style={{ backgroundColor: 'var(--bg-page)' }}>
         <Sidebar mobileOpen={sidebarOpen} onClose={closeSidebar} />
-        <div className="lg:ml-[230px] min-h-screen flex flex-col">
+        <div className="lg:ml-[230px] min-h-screen flex flex-col min-w-0 overflow-x-clip">
           <TopHeader title={title} onToggleSidebar={openSidebar} />
-          <main className="flex-1 p-4 sm:p-6 lg:p-8 w-full max-w-full">
+          <main className="flex-1 p-4 sm:p-6 lg:p-8 w-full max-w-full min-w-0">
             <Outlet />
           </main>
         </div>

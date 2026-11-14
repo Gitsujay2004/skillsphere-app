@@ -45,7 +45,7 @@ async function request(method, path, body) {
   return data;
 }
 
-async function uploadRequest(method, path, formData) {
+async function uploadRequest(method, path, formData, options = {}) {
   const headers = {
     ...authHeaders(),
   };
@@ -54,6 +54,7 @@ async function uploadRequest(method, path, formData) {
     method,
     headers,
     body: formData,
+    keepalive: Boolean(options.keepalive),
   });
 
   const text = await res.text();
@@ -226,30 +227,61 @@ export const api = {
     return `${protocol}//${window.location.host}/api/live-sessions/ws/${liveSessionId}/classroom?token=${token}`;
   },
 
-  // Recording (GridFS) - internal only, not exposed to users
-  uploadRecording: (liveSessionId, formData) =>
-    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/upload`, formData),
-
-  // Session Notes
-  generateSessionNotes: (liveSessionId) =>
-    request("POST", `/live-sessions/${liveSessionId}/notes/generate?tz_offset_minutes=${new Date().getTimezoneOffset()}`),
-  getSessionNotes: (liveSessionId) =>
-    request("GET", `/live-sessions/${liveSessionId}/notes`),
-  notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
-  downloadSessionNotesPdf: async (liveSessionId) => {
-    const res = await fetch(
-      `${api.notesPdfUrl(liveSessionId)}?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
-      { headers: { ...authHeaders() } }
-    );
+  // Recording & Snapshots (GridFS, participant-authorized)
+  uploadRecording: (liveSessionId, formData, options) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/upload`, formData, options),
+  updateRecordingAccess: (liveSessionId, sharedWithStudent) =>
+    request("PUT", `/live-sessions/${liveSessionId}/recording/access`, {
+      shared_with_student: Boolean(sharedWithStudent),
+    }),
+  fetchRecordingBlob: async (liveSessionId) => {
+    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/recording`, {
+      headers: { ...authHeaders() },
+    });
     if (!res.ok) {
       let detail;
       try {
         const data = await res.json();
         detail = data.detail || data.message;
       } catch {}
-      throw new Error(detail || `Failed to download notes (${res.status})`);
+      const err = new Error(detail || `Failed to load recording (${res.status})`);
+      err.status = res.status;
+      throw err;
     }
     return res.blob();
+  },
+  uploadScreenSnapshot: (liveSessionId, formData) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/snapshots`, formData),
+  listScreenSnapshots: (liveSessionId) =>
+    request("GET", `/live-sessions/${liveSessionId}/snapshots`),
+  fetchSnapshotBlob: async (liveSessionId, snapshotId) => {
+    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/snapshots/${snapshotId}`, {
+      headers: { ...authHeaders() },
+    });
+    if (!res.ok) {
+      throw new Error(`Failed to load snapshot (${res.status})`);
+    }
+    return res.blob();
+  },
+
+  // Session Notes
+  generateSessionNotes: (liveSessionId, force = false) =>
+    request(
+      "POST",
+      `/live-sessions/${liveSessionId}/notes/generate?tz_offset_minutes=${new Date().getTimezoneOffset()}${force ? "&force=true" : ""}`
+    ),
+  getSessionNotes: (liveSessionId) =>
+    request(
+      "GET",
+      `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`
+    ),
+  notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
+  downloadSessionNotesPdf: async (liveSessionId) => {
+    const res = await fetch(
+      `${api.notesPdfUrl(liveSessionId)}?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
+      { headers: { ...authHeaders() } }
+    );
+    return parsePdfResponse(res);
   },
 
   // Video Notes — generate a PDF from a recorded live session (Stage 6 pipeline)

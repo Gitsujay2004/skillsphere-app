@@ -38,8 +38,8 @@ test("returns null when no filename is present", () => {
 
 // ── parsePdfResponse ─────────────────────────────────────────────────
 test("returns the blob and filename for a successful PDF response", async () => {
-  const body = new Blob([new Uint8Array([0x25, 0x50, 0x44, 0x46])]); // %PDF
-  const res = new Response(body, {
+  const pdfBytes = "%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< >>\n%%EOF";
+  const res = new Response(pdfBytes, {
     status: 200,
     headers: {
       "Content-Type": "application/pdf",
@@ -49,7 +49,38 @@ test("returns the blob and filename for a successful PDF response", async () => 
 
   const { blob, filename } = await parsePdfResponse(res);
   assert.equal(filename, "Algebra_video_notes.pdf");
-  assert.equal(blob.size, 4);
+  assert.ok(blob instanceof Blob);
+  assert.equal(blob.size, pdfBytes.length);
+});
+
+test("rejects an empty PDF response instead of downloading it", async () => {
+  const res = new Response("", {
+    status: 200,
+    headers: { "Content-Type": "application/pdf" },
+  });
+
+  await assert.rejects(
+    () => parsePdfResponse(res),
+    (err) => {
+      assert.match(err.message, /empty PDF/i);
+      return true;
+    }
+  );
+});
+
+test("rejects a 200 response whose body is not PDF content", async () => {
+  const res = new Response(JSON.stringify({ detail: "unexpected JSON" }), {
+    status: 200,
+    headers: { "Content-Type": "application/json" },
+  });
+
+  await assert.rejects(
+    () => parsePdfResponse(res),
+    (err) => {
+      assert.match(err.message, /invalid PDF/i);
+      return true;
+    }
+  );
 });
 
 test("throws the backend detail on a JSON error and never returns a blob", async () => {

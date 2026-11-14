@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, Fragment } from "react";
+import { useState, useEffect, useRef, useId, Fragment } from "react";
 import { useParams, Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
@@ -273,6 +273,7 @@ export default function Profile() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const learnParam = searchParams.get("learn") || "";
+  const dotPatternId = `profile-hero-dots-${useId().replace(/:/g, "")}`;
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -886,23 +887,40 @@ export default function Profile() {
       {/* ===== Header / Hero ===== */}
       <section className="overflow-hidden rounded-3xl bg-white dark:bg-stone-900 shadow-premium border border-stone-100 dark:border-stone-700/50 animate-fade-in">
         {/* Cover banner */}
-        <div className="relative h-28 sm:h-36 bg-gradient-to-br from-indigo-600 via-brand-500 to-violet-500 overflow-hidden">
-          <div className="absolute inset-0 opacity-40" style={{ backgroundImage: "radial-gradient(rgba(255,255,255,0.25) 1px, transparent 1px)", backgroundSize: "20px 20px" }} />
-          <div className="absolute top-[-40px] right-[-40px] w-[200px] h-[200px] bg-white/10 rounded-full blur-xl" />
-          <div className="absolute bottom-[-60px] right-[140px] w-[120px] h-[120px] bg-white/5 rounded-full blur-xl" />
-          <div className="absolute top-[20px] right-[300px] w-[60px] h-[60px] bg-white/10 rounded-full blur-xl" />
-          <div className="absolute left-8 bottom-0 translate-y-1/3 w-28 h-28 rounded-full bg-white/20 blur-2xl" />
-          <div className="absolute -bottom-px inset-x-0 h-5 bg-gradient-to-t from-white dark:from-stone-900 to-transparent" />
+        <div className="profile-hero-banner relative h-[120px] sm:h-[180px] overflow-hidden">
+          <svg className="absolute inset-0 w-full h-full pointer-events-none" aria-hidden="true">
+            <defs>
+              <pattern id={dotPatternId} width="22" height="22" patternUnits="userSpaceOnUse">
+                <circle cx="2" cy="2" r="1" fill="#FFFFFF" fillOpacity="0.14" />
+              </pattern>
+            </defs>
+            <rect width="100%" height="100%" fill={`url(#${dotPatternId})`} />
+            <circle cx="12%" cy="22%" r="88" fill="#FFFFFF" fillOpacity="0.06" />
+            <circle cx="88%" cy="16%" r="126" fill="#FFFFFF" fillOpacity="0.08" />
+            <circle cx="76%" cy="78%" r="62" fill="#FFE4E6" fillOpacity="0.08" />
+          </svg>
+
+          <svg
+            className="absolute -bottom-px inset-x-0 w-full h-5 sm:h-7 text-white dark:text-stone-900 pointer-events-none block"
+            viewBox="0 0 1440 28"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <path
+              d="M0,14 C320,28 720,26 1080,10 C1260,2 1370,6 1440,12 L1440,28 L0,28 Z"
+              fill="currentColor"
+            />
+          </svg>
 
           {isOwnProfile && (
-            <div className="absolute top-4 right-4 flex items-center gap-2">
+            <div className="absolute top-3 right-3 sm:top-4 sm:right-4 z-10 flex items-center gap-2">
               {editing ? (
                 <>
-                  <Button variant="ghost" size="sm" onClick={() => setEditing(false)} className="!bg-white/85 dark:!bg-stone-800/85 backdrop-blur !text-stone-700 dark:!text-stone-200 hover:!bg-white dark:hover:!bg-stone-700">Cancel</Button>
-                  <Button variant="primary" size="sm" onClick={handleSaveProfile} loading={editSaving}>{editSaving ? "Saving..." : "Save Changes"}</Button>
+                  <Button variant="ghost" size="sm" onClick={() => setEditing(false)} className="!rounded-full !bg-white dark:!bg-stone-800 !text-stone-700 dark:!text-stone-200 hover:!bg-stone-100 dark:hover:!bg-stone-700 !shadow-elevated">Cancel</Button>
+                  <Button variant="primary" size="sm" onClick={handleSaveProfile} loading={editSaving} className="!rounded-full">{editSaving ? "Saving..." : "Save Changes"}</Button>
                 </>
               ) : (
-                <Button variant="secondary" size="sm" onClick={startEditing} className="!bg-white/85 dark:!bg-stone-800/85 backdrop-blur !text-stone-800 dark:!text-stone-100 hover:!bg-white dark:hover:!bg-stone-700 !shadow-lg">
+                <Button variant="secondary" size="sm" onClick={startEditing} className="!rounded-full !border-0 !bg-white dark:!bg-stone-800 !text-stone-800 dark:!text-stone-100 hover:!bg-stone-50 dark:hover:!bg-stone-700 !shadow-elevated">
                   <Pencil size={14} />
                   Edit Profile
                 </Button>
@@ -912,16 +930,16 @@ export default function Profile() {
         </div>
 
         {/* Avatar + identity */}
-        <div className="px-5 sm:px-8 pb-6">
-          <div className="flex flex-col sm:flex-row gap-4 sm:items-end">
-            <div className="relative flex-shrink-0 self-start -mt-10 sm:-mt-14">
+        <div className="px-5 sm:px-8 pb-6 pt-1">
+          <div className="flex flex-col sm:flex-row items-center sm:items-start gap-4 sm:gap-5">
+            <div className="relative z-10 flex-shrink-0 -mt-14">
               {editing ? (
                 <div
                   onDrop={handlePhotoDrop}
                   onDragOver={handlePhotoDragOver}
                   onDragLeave={handlePhotoDragLeave}
                   onClick={() => fileInputRef.current?.click()}
-                  className={`w-24 h-24 rounded-full flex items-center justify-center ring-4 ring-white dark:ring-stone-900 cursor-pointer transition-all overflow-hidden shadow-lg ${
+                  className={`w-24 h-24 rounded-full flex items-center justify-center ring-4 ring-white dark:ring-stone-900 cursor-pointer transition-all overflow-hidden shadow-lifted ${
                     dragOver ? "ring-brand-400 ring-offset-2 bg-brand-50 dark:bg-brand-900/30" : "bg-brand-100 dark:bg-brand-900/20"
                   }`}
                 >
@@ -935,10 +953,8 @@ export default function Profile() {
                   <input ref={fileInputRef} type="file" accept="image/jpeg,image/png,image/webp" onChange={handlePhotoSelect} className="hidden" />
                 </div>
               ) : (
-                <div className="p-[3px] rounded-full bg-gradient-to-tr from-brand-500 via-violet-400 to-coral-400 shadow-lg shadow-brand-500/30 ring-4 ring-white/70 dark:ring-stone-900/70">
-                  <div className="p-1 rounded-full bg-white dark:bg-stone-900">
-                    <Avatar src={profile.profile_photo} name={profile.name} size="2xl" />
-                  </div>
+                <div className="rounded-full ring-4 ring-white dark:ring-stone-900 shadow-lifted">
+                  <Avatar src={profile.profile_photo} name={profile.name} size="2xl" className="!ring-0 !shadow-none" />
                 </div>
               )}
               {editing && (
@@ -951,80 +967,104 @@ export default function Profile() {
               )}
             </div>
 
-            <div className="flex-1 min-w-0 pb-0.5">
-              {editing ? (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4 sm:mt-1">
-                  <Input value={editForm.first_name} onChange={(e) => setEditForm((f) => ({ ...f, first_name: e.target.value }))} placeholder="First name" label="First Name" />
-                  <Input value={editForm.last_name} onChange={(e) => setEditForm((f) => ({ ...f, last_name: e.target.value }))} placeholder="Last name" label="Last Name" />
-                  <Input value={editForm.location} onChange={(e) => setEditForm((f) => ({ ...f, location: e.target.value }))} placeholder="Location" label="Location" />
-                  <Select value={editForm.experience_level} onChange={(e) => setEditForm((f) => ({ ...f, experience_level: e.target.value }))} label="Experience Level">
-                    {EXPERIENCE_LEVELS.map((l) => <option key={l} value={l}>{l}</option>)}
-                  </Select>
-                </div>
-              ) : (
-                <div className="mt-4 sm:mt-1">
-                  <h1 className="font-display text-2xl sm:text-3xl font-bold text-stone-900 dark:text-stone-100 flex flex-wrap items-center gap-2 drop-shadow-sm">
-                    {profile.name}
-                    {profile.experience_level && <StatusBadge status={profile.experience_level} />}
-                  </h1>
-                  {hasLocation ? (
-                    <p className="inline-flex items-center gap-1.5 text-sm text-stone-500 dark:text-stone-400 mt-1">
-                      <MapPin size={16} className="text-brand-500 dark:text-brand-400" />
-                      {locationValue}
-                    </p>
-                  ) : (
-                    <p className="inline-flex items-center gap-1.5 text-sm text-stone-400 dark:text-stone-500 mt-1">
-                      <MapPin size={16} className="text-stone-300 dark:text-stone-600" />
-                      Location not set
-                    </p>
-                  )}
-                  {profile.bio && (
-                    <p className="text-sm text-stone-600 dark:text-stone-300 leading-relaxed mt-3 max-w-2xl">{profile.bio}</p>
-                  )}
+            <div className="flex-1 min-w-0 w-full flex flex-col md:flex-row md:items-start md:justify-between gap-4 sm:pt-1">
+              <div className="min-w-0 flex-1 text-center sm:text-left">
+                {editing ? (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-1 sm:mt-0">
+                    <Input value={editForm.first_name} onChange={(e) => setEditForm((f) => ({ ...f, first_name: e.target.value }))} placeholder="First name" label="First Name" />
+                    <Input value={editForm.last_name} onChange={(e) => setEditForm((f) => ({ ...f, last_name: e.target.value }))} placeholder="Last name" label="Last Name" />
+                    <Input value={editForm.location} onChange={(e) => setEditForm((f) => ({ ...f, location: e.target.value }))} placeholder="Location" label="Location" />
+                    <Select value={editForm.experience_level} onChange={(e) => setEditForm((f) => ({ ...f, experience_level: e.target.value }))} label="Experience Level">
+                      {EXPERIENCE_LEVELS.map((l) => <option key={l} value={l}>{l}</option>)}
+                    </Select>
+                  </div>
+                ) : (
+                  <div>
+                    <div className="flex flex-col sm:flex-row sm:flex-wrap items-center justify-center sm:justify-start gap-1.5 sm:gap-2.5">
+                      <h1 className="font-display text-2xl sm:text-3xl font-bold text-stone-900 dark:text-stone-100 leading-tight">
+                        {profile.name}
+                      </h1>
+                      {profile.experience_level && <StatusBadge status={profile.experience_level} />}
+                    </div>
+
+                    {hasLocation ? (
+                      <p className="inline-flex items-center justify-center sm:justify-start gap-1.5 text-sm text-stone-500 dark:text-stone-400 mt-1.5">
+                        <MapPin size={15} className="text-brand-500 dark:text-brand-400 flex-shrink-0" />
+                        <span>{locationValue}</span>
+                      </p>
+                    ) : (
+                      <p className="inline-flex items-center justify-center sm:justify-start gap-1.5 text-sm text-stone-400 dark:text-stone-500 mt-1.5">
+                        <MapPin size={15} className="text-stone-300 dark:text-stone-600 flex-shrink-0" />
+                        <span>Location not set</span>
+                      </p>
+                    )}
+
+                    {profile.bio && (
+                      <p className="text-sm text-stone-600 dark:text-stone-300 leading-relaxed mt-3 max-w-2xl mx-auto sm:mx-0">
+                        {profile.bio}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {!editing && (
+                <div className="flex flex-col items-center sm:items-start md:items-end gap-2.5 flex-shrink-0 md:pt-1">
+                  <div className="flex flex-wrap items-center justify-center sm:justify-start md:justify-end gap-2">
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 px-3 py-1 text-xs font-semibold text-stone-600 dark:text-stone-300 shadow-sm whitespace-nowrap">
+                      <BookOpen size={13} className="text-brand-500 dark:text-brand-400" />
+                      {(profile.skills_teaching || []).length} skill{(profile.skills_teaching || []).length !== 1 ? "s" : ""}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 px-3 py-1 text-xs font-semibold text-stone-600 dark:text-stone-300 shadow-sm whitespace-nowrap">
+                      <Calendar size={13} className="text-coral-500 dark:text-coral-400" />
+                      {totalSessions} session{totalSessions !== 1 ? "s" : ""}
+                    </span>
+                    {avgRating != null && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 px-3 py-1 text-xs font-semibold text-stone-600 dark:text-stone-300 shadow-sm whitespace-nowrap">
+                        <Star size={13} className="text-amber-500 fill-amber-500 dark:text-amber-400" />
+                        {avgRating.toFixed(1)} avg rating
+                      </span>
+                    )}
+                  </div>
 
                   {(profile.github_url || profile.linkedin_url || profile.portfolio_url) && (
-                    <div className="flex items-center gap-3 mt-3">
-                      <span className="text-xs font-semibold uppercase tracking-wide text-stone-400 dark:text-stone-500">
-                        Connect
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        {profile.github_url && (
-                          <a
-                            href={profile.github_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            aria-label="GitHub"
-                            title="GitHub"
-                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-stone-900 transition-colors duration-200"
-                          >
-                            <GitHubIcon className="w-[18px] h-[18px]" />
-                          </a>
-                        )}
-                        {profile.linkedin_url && (
-                          <a
-                            href={profile.linkedin_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            aria-label="LinkedIn"
-                            title="LinkedIn"
-                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-[#0A66C2] transition-colors duration-200"
-                          >
-                            <LinkedInIcon className="w-[18px] h-[18px]" />
-                          </a>
-                        )}
-                        {profile.portfolio_url && (
-                          <a
-                            href={profile.portfolio_url}
-                            target="_blank"
-                            rel="noreferrer"
-                            aria-label="Portfolio / Website"
-                            title="Portfolio / Website"
-                            className="w-9 h-9 rounded-xl flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:bg-brand-500 transition-colors duration-200"
-                          >
-                            <Globe className="w-[18px] h-[18px]" />
-                          </a>
-                        )}
-                      </div>
+                    <div className="flex items-center gap-1.5">
+                      {profile.github_url && (
+                        <a
+                          href={profile.github_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label="GitHub"
+                          title="GitHub"
+                          className="w-8 h-8 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:border-stone-900 hover:bg-stone-900 dark:hover:border-stone-100 dark:hover:bg-stone-100 dark:hover:text-stone-900 transition-colors duration-200 shadow-sm"
+                        >
+                          <GitHubIcon className="w-4 h-4" />
+                        </a>
+                      )}
+                      {profile.linkedin_url && (
+                        <a
+                          href={profile.linkedin_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label="LinkedIn"
+                          title="LinkedIn"
+                          className="w-8 h-8 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:border-[#0A66C2] hover:bg-[#0A66C2] transition-colors duration-200 shadow-sm"
+                        >
+                          <LinkedInIcon className="w-4 h-4" />
+                        </a>
+                      )}
+                      {profile.portfolio_url && (
+                        <a
+                          href={profile.portfolio_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          aria-label="Portfolio / Website"
+                          title="Portfolio / Website"
+                          className="w-8 h-8 rounded-full border border-stone-200/80 dark:border-stone-700/60 bg-stone-50 dark:bg-stone-800/70 flex items-center justify-center text-stone-500 dark:text-stone-400 hover:text-white hover:border-brand-500 hover:bg-brand-500 transition-colors duration-200 shadow-sm"
+                        >
+                          <Globe className="w-4 h-4" />
+                        </a>
+                      )}
                     </div>
                   )}
                 </div>

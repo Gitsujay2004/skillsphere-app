@@ -301,6 +301,14 @@
     box-shadow: 0 0 24px rgb(79 57 246 / 0.25), 0 0 72px rgb(79 57 246 / 0.08);
   }
 
+  .profile-hero-banner {
+    background: linear-gradient(130deg, #4338CA 0%, #6D28D9 42%, #7C3AED 68%, #DB2777 90%, #FB7185 100%);
+  }
+
+  .dark .profile-hero-banner {
+    background: linear-gradient(130deg, #28245E 0%, #3E2673 42%, #4A2D87 68%, #732959 90%, #8A3C54 100%);
+  }
+
   .hero-gradient {
     background: linear-gradient(135deg, #4F39F6 0%, #3B28CC 25%, #6C5CE7 50%, #4F39F6 75%, #3725B8 100%);
     background-size: 200% 200%;

@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
 import { triggerDownload } from "../lib/downloadFilename.mjs";
+import { resolveSessionNotesPdfFilename } from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import RateSessionModal from "../components/RateSessionModal.jsx";
 import Card from "../ui/Card.jsx";
@@ -30,6 +31,7 @@ export default function LiveSessions() {
   const [confirmCancelId, setConfirmCancelId] = useState(null);
   const [rateSession, setRateSession] = useState(null);
   const [videoPdfId, setVideoPdfId] = useState(null);
+  const [notesPdfId, setNotesPdfId] = useState(null);
   const [videoPdfNotice, setVideoPdfNotice] = useState(null);
 
   useEffect(() => {
@@ -41,6 +43,14 @@ export default function LiveSessions() {
     if (user) {
       loadLiveSessions();
     }
+  }, [user]);
+
+  // Refresh from the server so a session started by the teacher flips to
+  // "Join" without the student having to reload the page.
+  useEffect(() => {
+    if (!user) return;
+    const id = setInterval(loadLiveSessions, 15000);
+    return () => clearInterval(id);
   }, [user]);
 
   async function loadLiveSessions() {
@@ -57,17 +67,30 @@ export default function LiveSessions() {
 
   // Re-derive session buckets every render using effective_status + live time checks.
   // `now` ticks every 30s so categories update in real time.
-  const upcomingSessions = sessions.filter((s) => s.effective_status === "upcoming");
-  const liveNowSessions = sessions.filter(
-    (s) => s.effective_status === "live" || (s.effective_status === "upcoming" && isWithinSessionWindow(s.scheduled_time, s.duration_minutes))
+  const upcomingSessions = sessions.filter(
+    (s) => s.status !== "live" && s.effective_status === "upcoming"
   );
-  const expiredSessions = sessions.filter((s) => s.effective_status === "expired");
+  const liveNowSessions = sessions.filter(
+    (s) =>
+      s.status === "live" ||
+      s.effective_status === "live" ||
+      (s.effective_status === "upcoming" && isWithinSessionWindow(s.scheduled_time, s.duration_minutes))
+  );
+  const expiredSessions = sessions.filter(
+    (s) => s.status !== "live" && s.effective_status === "expired"
+  );
   const pastSessions = sessions.filter(
-    (s) => s.effective_status === "completed" || s.effective_status === "cancelled"
+    (s) =>
+      s.status !== "live" &&
+      (s.effective_status === "completed" || s.effective_status === "cancelled")
   );
 
   function canJoinSession(session) {
-    return session.effective_status === "live" || isWithinSessionWindow(session.scheduled_time, session.duration_minutes);
+    return (
+      session.status === "live" ||
+      session.effective_status === "live" ||
+      isWithinSessionWindow(session.scheduled_time, session.duration_minutes)
+    );
   }
 
   async function handleCancelSession(sessionId) {
@@ -100,6 +123,25 @@ export default function LiveSessions() {
       });
     } finally {
       setVideoPdfId(null);
+    }
+  }
+
+  async function handleDownloadNotesPdf(session) {
+    if (notesPdfId) return;
+    setNotesPdfId(session.id);
+    setVideoPdfNotice(null);
+    try {
+      const { blob, filename } = await api.downloadSessionNotesPdf(session.id);
+      triggerDownload(blob, resolveSessionNotesPdfFilename(session.skill, filename));
+      setVideoPdfNotice({ type: "success", sessionId: session.id, message: "Session Notes PDF download started." });
+    } catch (err) {
+      setVideoPdfNotice({
+        type: "error",
+        sessionId: session.id,
+        message: err.message || "Failed to download the PDF. Please try again.",
+      });
+    } finally {
+      setNotesPdfId(null);
     }
   }
 
@@ -147,8 +189,13 @@ export default function LiveSessions() {
                             <Badge variant="success">Upcoming</Badge>
                           </div>
                           <h3 className="card-title mb-1">
-                            {session.skill}
+                            {session.title || session.skill}
                           </h3>
+                          {session.title && (
+                            <p className="text-xs font-medium text-brand-600 dark:text-brand-400 mb-0.5">
+                              {session.skill}
+                            </p>
+                          )}
                           <p className="text-sm text-stone-400 dark:text-stone-500 mb-3">
                             with {session.other_user?.name}
                           </p>
@@ -226,8 +273,13 @@ export default function LiveSessions() {
                             <Badge variant="danger">LIVE</Badge>
                           </div>
                           <h3 className="card-title mb-1">
-                            {session.skill}
+                            {session.title || session.skill}
                           </h3>
+                          {session.title && (
+                            <p className="text-xs font-medium text-brand-600 dark:text-brand-400 mb-0.5">
+                              {session.skill}
+                            </p>
+                          )}
                           <p className="text-sm text-stone-400 dark:text-stone-500 mb-3">
                             with {session.other_user?.name}
                           </p>
@@ -259,7 +311,7 @@ export default function LiveSessions() {
                 <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
                   {pastSessions.map((session) => {
                     const { date } = formatDateTime(session.scheduled_time);
-                    const hasNotes = session.ai_notes;
+                    const hasNotes = Boolean(session.has_notes || session.ai_notes);
 
                     return (
                       <Card key={session.id} className="p-0 overflow-hidden shadow-premium hover:shadow-premium-hover transition-all duration-200">
@@ -269,8 +321,13 @@ export default function LiveSessions() {
                             <Badge variant="success">Completed</Badge>
                           </div>
                           <h3 className="card-title mb-1">
-                            {session.skill}
+                            {session.title || session.skill}
                           </h3>
+                          {session.title && (
+                            <p className="text-xs font-medium text-brand-600 dark:text-brand-400 mb-0.5">
+                              {session.skill}
+                            </p>
+                          )}
                           <p className="text-sm text-stone-400 dark:text-stone-500 mb-3">
                             with {session.other_user?.name} on {date}
                           </p>
@@ -280,10 +337,22 @@ export default function LiveSessions() {
                             to={`/classroom/${session.id}/notes`}
                             className="block w-full text-center px-4 py-2 bg-mint-50 dark:bg-mint-900/30 text-mint-600 dark:text-mint-400 rounded-lg hover:bg-mint-100 dark:hover:bg-mint-800 transition-colors font-medium text-sm"
                           >
-                            {hasNotes ? "View Session Notes" : "Generate Notes"}
+                            {hasNotes ? "View Notes & Recording" : "Notes, Recording & PDF"}
                           </Link>
 
-                          {session.has_recording && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            className="w-full"
+                            loading={notesPdfId === session.id}
+                            disabled={notesPdfId !== null && notesPdfId !== session.id}
+                            onClick={() => handleDownloadNotesPdf(session)}
+                          >
+                            <FileText size={14} />
+                            {notesPdfId === session.id ? "Preparing PDF..." : "Download Session PDF"}
+                          </Button>
+
+                          {(session.can_view_recording ?? session.has_recording) && (
                             <Button
                               variant="secondary"
                               size="sm"
@@ -357,8 +426,13 @@ export default function LiveSessions() {
                             <Badge variant="info">Expired</Badge>
                           </div>
                           <h3 className="card-title mb-1">
-                            {session.skill}
+                            {session.title || session.skill}
                           </h3>
+                          {session.title && (
+                            <p className="text-xs font-medium text-brand-600 dark:text-brand-400 mb-0.5">
+                              {session.skill}
+                            </p>
+                          )}
                           <p className="text-sm text-stone-400 dark:text-stone-500 mb-3">
                             with {session.other_user?.name}
                           </p>
@@ -395,7 +469,7 @@ export default function LiveSessions() {
                   <div className="p-6 border-b border-stone-200 dark:border-stone-700 sticky top-0 bg-white dark:bg-stone-800 z-10">
                     <div className="flex items-center justify-between">
                       <h2 className="font-display text-xl font-bold text-stone-900 dark:text-stone-100">
-                        {selectedSession.skill} Session
+                        {selectedSession.title || `${selectedSession.skill} Session`}
                       </h2>
                       <button
                         onClick={() => setSelectedSession(null)}
@@ -451,6 +525,11 @@ export default function LiveSessions() {
                       <h3 className="card-title mb-3">
                         Session Details
                       </h3>
+                      {selectedSession.description && (
+                        <p className="text-sm text-stone-700 dark:text-stone-200 mb-2">
+                          {selectedSession.description}
+                        </p>
+                      )}
                       <p className="text-sm text-stone-600 dark:text-stone-300">
                         This session involves teaching <span className="font-medium text-stone-900 dark:text-stone-100">{selectedSession.skill}</span> to {selectedSession.other_user?.name}. The live classroom will include a video feed, whiteboard, real-time chat, and teacher controls for managing the class.
                       </p>

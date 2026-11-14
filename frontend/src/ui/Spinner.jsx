@@ -59,12 +59,12 @@ export function SkeletonList({ count = 3, className = "" }) {
 
 export function SkeletonStats({ className = "" }) {
   return (
-    <div className={`grid gap-4 grid-cols-2 lg:grid-cols-4 ${className}`}>
+    <div className={`grid gap-3 sm:gap-4 grid-cols-1 min-[340px]:grid-cols-2 lg:grid-cols-4 ${className}`}>
       {Array.from({ length: 4 }).map((_, i) => (
-        <div key={i} className="rounded-3xl bg-white dark:bg-stone-900 p-5 shadow-premium">
-          <div className="flex items-center gap-4">
-            <div className="w-12 h-12 rounded-xl skeleton" />
-            <div className="flex-1 space-y-2">
+        <div key={i} className="rounded-3xl bg-white dark:bg-stone-900 p-4 sm:p-5 shadow-premium">
+          <div className="flex flex-col items-start gap-2.5 sm:flex-row sm:items-center sm:gap-4">
+            <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl skeleton flex-shrink-0" />
+            <div className="flex-1 min-w-0 w-full space-y-2">
               <div className="h-3 w-16 skeleton" />
               <div className="h-7 w-12 skeleton" />
             </div>

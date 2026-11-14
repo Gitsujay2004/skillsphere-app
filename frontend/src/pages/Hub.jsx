@@ -3,6 +3,8 @@ import { Link, useLocation } from "react-router-dom";
 import { Download, Lightbulb, Play, Video, X, BookOpen, GraduationCap, Users, Search, Star } from "lucide-react";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
+import { triggerDownload } from "../lib/downloadFilename.mjs";
+import { resolveSessionNotesPdfFilename } from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import RateSessionModal from "../components/RateSessionModal.jsx";
 import Tabs from "../ui/Tabs.jsx";
@@ -56,13 +58,17 @@ function groupByConnection(liveSessions, seedConnections = []) {
     if (s.skill) g.skill = s.skill;
 
     // Use backend effective_status for reliable categorization.
-    // Sessions within their time window (even if "scheduled" in DB) are live.
-    const eff = s.effective_status;
-    const isInWindow = isWithinSessionWindow(s.scheduled_time, s.duration_minutes);
+    // A teacher-started session is live even if it is outside its scheduled
+    // window (early start / running long).
+    const eff = s.status === "live" ? "live" : s.effective_status;
 
-    if (eff === "completed" || eff === "cancelled" || eff === "expired") {
+    if (s.status === "live" || eff === "live") {
+      // Show the nearest upcoming/live session per connection
+      const st = new Date(s.scheduled_time.endsWith("Z") ? s.scheduled_time : s.scheduled_time + "Z").getTime();
+      if (!g.upcoming || st < new Date(g.upcoming.scheduled_time).getTime()) g.upcoming = s;
+    } else if (eff === "completed" || eff === "cancelled" || eff === "expired") {
       g.past.push(s);
-    } else if (eff === "upcoming" || (eff === "live" && isInWindow)) {
+    } else if (eff === "upcoming") {
       // Show the nearest upcoming/live session per connection
       const st = new Date(s.scheduled_time.endsWith("Z") ? s.scheduled_time : s.scheduled_time + "Z").getTime();
       if (!g.upcoming || st < new Date(g.upcoming.scheduled_time).getTime()) g.upcoming = s;
@@ -95,18 +101,13 @@ function SessionNotesActions({ session, role, onNotesGenerated }) {
   };
 
   const handleDownload = async () => {
+    if (downloading) return;
     setDownloading(true);
     try {
-      const blob = await api.downloadSessionNotesPdf(session.id);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `session_notes_${session.id}.pdf`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      const { blob, filename } = await api.downloadSessionNotesPdf(session.id);
+      triggerDownload(blob, resolveSessionNotesPdfFilename(session.skill, filename));
     } catch (err) {
+      console.error("Session notes PDF download failed:", err);
       alert(err.message || "Failed to download notes. Please try again.");
     } finally {
       setDownloading(false);
@@ -186,7 +187,11 @@ function ConnectionCard({ group, role, onNotesGenerated, onRateSession }) {
 
   const upcomingTime = upcoming?.scheduled_time;
   const timeUntil = upcomingTime ? getTimeUntilSession(upcomingTime) : null;
-  const sessionActive = upcoming ? (upcoming.effective_status === "live" || isWithinSessionWindow(upcoming.scheduled_time, upcoming.duration_minutes)) : false;
+  const sessionActive = upcoming
+    ? upcoming.status === "live" ||
+      upcoming.effective_status === "live" ||
+      isWithinSessionWindow(upcoming.scheduled_time, upcoming.duration_minutes)
+    : false;
   const status = upcoming?.effective_status;
 
   return (
@@ -301,6 +306,13 @@ function TeachingTab({ refreshKey = 0 }) {
       .catch(() => setRequests([]))
       .finally(() => setRequestsLoading(false));
     loadLive();
+  }, [loadLive, refreshKey]);
+
+  // Keep the Join/Start state in sync when the other participant starts the
+  // class without a page reload.
+  useEffect(() => {
+    const id = setInterval(loadLive, 15000);
+    return () => clearInterval(id);
   }, [loadLive, refreshKey]);
 
   // Every accepted student connection gets a card, even before any session exists.
@@ -616,6 +628,13 @@ function LearningTab({ refreshKey = 0, onRateSession }) {
   useEffect(() => {
     fetchBrowse(1, skillFilter);
     loadLive();
+  }, [loadLive, refreshKey]);
+
+  // Keep the Join/Start state in sync when the other participant starts the
+  // class without a page reload.
+  useEffect(() => {
+    const id = setInterval(loadLive, 15000);
+    return () => clearInterval(id);
   }, [loadLive, refreshKey]);
 
   const learningGroups = groupByConnection(liveSessions.filter((s) => s.my_role === "student"));

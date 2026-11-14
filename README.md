@@ -39,7 +39,7 @@ The app is split into two parts:
 ### AI Features (Google Gemini)
 - **Resume Analyzer** — upload a PDF/DOCX resume (max 5 MB) and get AI skills/gap analysis and feedback
 - **Skill Quizzes** — AI-generated 8-question MCQs, cached per skill, with score tracking and results history
-- **Session Notes** — AI-generated notes from attendance/chat/whiteboard data, downloadable as a branded PDF
+- **Session Notes** — generate downloadable, branded PDF notes **fully locally, with no API keys**: session audio is transcribed with `openai-whisper`, shared-screen and whiteboard snapshots are read with local OCR (`easyocr`), the in-classroom chat is folded in, and everything is summarized by a local **Ollama** map-reduce pass. If audio, OCR or Ollama is unavailable, the PDF still builds from whatever material exists.
 - **Video Notes** — generate downloadable PDF notes **from a session recording**, using Gemini plus local `openai-whisper` transcription when available
 - **Learning Recommendations** — personalized learning path, skill gaps, tips, and growth summary
 - Gemini model auto-resolution with fallback candidates (`gemini-3.5-flash`, `gemini-flash-latest`) and placeholder-key detection at startup
@@ -86,7 +86,9 @@ Features that are planned or partially implemented, and how they currently diffe
 | bcrypt | 4.2.1 | Password hashing |
 | Authlib | 1.7.2 | Google & Facebook OAuth |
 | google-generativeai | 0.8.3 | Gemini AI features (matching, video scoring, resume, quizzes, notes, recommendations) |
-| openai-whisper | 20250625 | Local speech-to-text for video session notes (pulls in PyTorch — large, optional) |
+| openai-whisper | 20250625 | Local speech-to-text for session & video notes (pulls in PyTorch — large, optional) |
+| easyocr | 1.7.2 | Local OCR for shared-screen & whiteboard snapshots (pure `pip`, no system binary; downloads models on first use) |
+| Ollama (external service) | — | Local LLM server used to summarize session notes (`http://localhost:11434`) |
 | FFmpeg (external binary) | — | Recording processing & audio extraction (invoked via `subprocess`; must be on `PATH`) |
 | Pillow | 12.3.0 | Image handling |
 | pypdfium2 | 5.13.0 | PDF rendering support |
@@ -103,10 +105,16 @@ Features that are planned or partially implemented, and how they currently diffe
 
 ```
 skillsphere-app/
+├── .vscode/
+│   └── settings.json                   # Python interpreter + analysis paths
+├── .gitignore                          # ignores env files, caches, deps, certs
+├── README.md
+├── hints.txt
 ├── backend/
 │   ├── requirements.txt
 │   ├── pytest.ini                      # pytest config (testpaths = tests, asyncio_mode = auto)
 │   ├── .env                            # local config — git-ignored, never commit secrets
+│   ├── .env.example                    # safe template for local configuration
 │   ├── seed_users.py                   # seeds 10 demo users (password: Test@1234)
 │   ├── list_models.py                  # dev utility: list available Gemini models
 │   ├── uploads/                        # runtime uploads: videos, certificates, resumes, chat files
@@ -156,6 +164,7 @@ skillsphere-app/
 │           ├── video_processing.py     # recording validation, GridFS, FFmpeg, transcription
 │           └── session_notes.py        # AI session-notes + PDF generation
 └── frontend/
+    ├── .env.example                    # optional WebRTC STUN/TURN overrides
     ├── index.html
     ├── vite.config.js                  # dev server (HTTPS if certs present) + /api proxy → :8000 (WS enabled)
     ├── tailwind.config.js              # design-system tokens (colors, fonts, shadows, animations)
@@ -174,6 +183,8 @@ skillsphere-app/
         │   ├── useRecording.js         # MediaRecorder → GridFS upload hook
         │   ├── dateUtils.js            # time formatting / session-window helpers
         │   ├── downloadFilename.mjs    # filename helper (unit-tested)
+        │   ├── liveClassroomUtils.mjs  # classroom/recording helpers (unit-tested)
+        │   ├── scheduleSessionUtils.mjs # scheduling helpers (unit-tested)
         │   └── __tests__/              # node --test unit tests
         ├── components/                 # Navbar, Sidebar, AppLayout, AuthHeader, AuthShell,
         │                               # ProtectedRoute, ProtectedLayout, TopHeader,
@@ -189,14 +200,35 @@ skillsphere-app/
 - **Python 3.10+**
 - **MongoDB** running locally (`mongodb://localhost:27017`) or a MongoDB Atlas connection string
 - Optional — required only for the corresponding features:
-  - **FFmpeg** on your `PATH` (recording processing + audio extraction for video session notes)
-  - **Google Gemini API key** (AI features: matching ranking, video scoring, resume analysis, quizzes, recommendations, session notes)
+  - **FFmpeg** on your `PATH` (recording processing + audio extraction for session & video notes)
+  - **Ollama** running locally with a pulled model (local session-notes summarization — **no API key needed**; see below)
+  - **Google Gemini API key** (other AI features: matching ranking, video scoring, resume analysis, quizzes, recommendations, video notes)
   - **Twilio credentials** (real signup SMS OTPs; the code is logged to the console otherwise)
   - **SMTP credentials** (password-reset OTP emails — there is **no** console fallback, so reset emails simply fail to send if SMTP is unconfigured)
   - **Google / Facebook OAuth app credentials** (social sign-in buttons are gracefully disabled without them)
   - **mkcert** on your `PATH` (only to serve the frontend over HTTPS for camera/mic on LAN devices)
 
-> Installing `openai-whisper` (in `requirements.txt`) pulls in **PyTorch**, a large download. If you don't need local transcription, you can install the rest of the requirements and skip Whisper.
+> Installing `openai-whisper` and `easyocr` (both in `requirements.txt`) pulls in **PyTorch**, a large download. If you don't need local transcription/OCR, you can install the rest of the requirements and skip them — the notes pipeline degrades gracefully and simply omits audio/screen content.
+
+### Local session notes (Whisper + easyocr + Ollama)
+
+The **Session Notes** pipeline runs entirely on your machine — no external API keys:
+
+| Stage | Tool | Install |
+| --- | --- | --- |
+| Audio → text | `openai-whisper` | `pip install -r requirements.txt` (already included) |
+| Screen/whiteboard → text | `easyocr` | `pip install -r requirements.txt` (already included; downloads OCR models on first use) |
+| Summarize | **Ollama** | Install from [ollama.com](https://ollama.com), then pull a small model |
+
+```bash
+# 1. Start Ollama (it runs at http://localhost:11434 by default)
+ollama serve
+
+# 2. Pull a small, fast summarization model
+ollama pull llama3.2:1b
+```
+
+The OCR models (~100 MB) are downloaded automatically the first time notes are generated. The default Ollama model is `llama3.2:1b`; override it with `OLLAMA_NOTES_MODEL`. If Ollama is not running, the pipeline falls back to a deterministic summary built only from the transcript/OCR/chat text.
 
 ## Installation / Setup
 
@@ -220,7 +252,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Create `backend/.env` from the environment-variable table below (a committed `.env.example` is **not** included in the repo — `.env` is git-ignored). The minimal set to get things running:
+Copy `backend/.env.example` to `backend/.env` and fill in your values (`.env` is git-ignored). The minimal set to get things running:
 
 ```bash
 MONGO_URI=mongodb://localhost:27017
@@ -266,6 +298,11 @@ The backend reads configuration from `backend/.env`. **Never commit this file** 
 | `GEMINI_API_KEY` | Google Gemini API key (required for AI features) | — |
 | `GEMINI_MODEL` | Preferred Gemini model (e.g. `gemini-2.5-flash`); falls back to built-in candidates when empty | `""` |
 | `WHISPER_MODEL` | Local Whisper transcription model: `tiny` / `base` / `small` / `medium` / `large` | `base` |
+| `OLLAMA_BASE_URL` | Base URL of the local Ollama server used to summarize session notes | `http://localhost:11434` |
+| `OLLAMA_NOTES_MODEL` | Ollama model used for session-notes summarization | `llama3.2:1b` |
+| `OLLAMA_TIMEOUT_SECONDS` | Per-request timeout (seconds) for Ollama summarization calls | `240` |
+| `OCR_ENGINE` | OCR engine for screen/whiteboard snapshots: `auto` / `easyocr` / `pytesseract` | `auto` |
+| `OCR_LANGUAGES` | Comma-separated OCR language codes | `en` |
 | `GOOGLE_CLIENT_ID` | Google OAuth client ID | — (optional) |
 | `GOOGLE_CLIENT_SECRET` | Google OAuth client secret | — (optional) |
 | `FACEBOOK_CLIENT_ID` | Facebook OAuth app ID | — (optional) |
@@ -589,7 +626,7 @@ No `LICENSE` file is currently included in this repository, so no formal license
 Manual notes preserved from the original README:
 
 - **Screenshots / Demo** — *Screenshots to be added.*
-- **`.env.example`** — The original README advised creating an `.env.example` from `.env` with the secrets blanked out. This is still recommended so contributors have a template; the repo itself does not commit one (`.env` is git-ignored via `.gitignore`).
+- **`.env.example`** — A sanitized `backend/.env.example` is committed as a template (with no real credentials). Copy it to `backend/.env` and fill in your values; `.env` stays git-ignored.
 - **Original license claim** — the previous README stated "MIT License. See `LICENSE` for details," but no `LICENSE` file exists in the repository; the License section above reflects that.
 - **HTTPS for camera/mic** — required for the live classroom; see [Accessing from other devices on the LAN](#accessing-from-other-devices-on-the-lan). `vite.config.js` already reads `certs/cert.pem` + `key.pem` and enables HTTPS when present — generate them with `npm run generate-certs`.
 

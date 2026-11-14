@@ -2,6 +2,12 @@ import { useState, useEffect } from "react";
 import { useNavigate, Link, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
+import {
+  mergeConnectedStudents,
+  resolveTeachingSkill,
+  buildSkillOptions,
+  validateScheduleForm,
+} from "../lib/scheduleSessionUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
@@ -20,6 +26,8 @@ export default function ScheduleSession() {
   const [connectionsLoading, setConnectionsLoading] = useState(true);
   const [selectedStudent, setSelectedStudent] = useState(null);
   const [selectedSkill, setSelectedSkill] = useState(preselectedSkill);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
   const [duration, setDuration] = useState(60);
@@ -30,41 +38,64 @@ export default function ScheduleSession() {
   const teachingSkills = user?.skills_teaching || [];
 
   useEffect(() => {
-    api.getRequests("all")
-      .then((data) => {
-        const reqs = data.requests || [];
-        const accepted = reqs.filter((r) => r.status === "accepted");
-        const seen = new Set();
-        const unique = [];
-        accepted.forEach((r) => {
-          // Only list connections where the current user is the TEACHER
-          // (to_user_id teaches the skill; from_user_id is the learner/student).
-          if (r.to_user_id !== user?.id || r.from_user_id === r.to_user_id) return;
-          const studentId = r.from_user_id;
-          if (!seen.has(studentId)) {
-            seen.add(studentId);
-            unique.push({
-              id: studentId,
-              name: r.from_user_name,
-              photo: r.from_user_photo,
-              skill: r.skill,
-            });
-          }
+    if (!user?.id) return;
+    let active = true;
+    setConnectionsLoading(true);
+
+    Promise.allSettled([
+      api.getRequests("all"),
+      api.listSessions(),
+      api.listLiveSessions(),
+    ])
+      .then(([reqRes, sessRes, liveRes]) => {
+        if (!active) return;
+
+        const unique = mergeConnectedStudents({
+          myId: user.id,
+          requests: reqRes.status === "fulfilled" ? reqRes.value?.requests || [] : [],
+          sessions: sessRes.status === "fulfilled" ? sessRes.value?.sessions || [] : [],
+          liveSessions: liveRes.status === "fulfilled" ? liveRes.value?.live_sessions || [] : [],
         });
+
         setConnections(unique);
         if (preselectedStudent) {
-          const match = unique.find((u) => u.id === preselectedStudent);
-          if (match) setSelectedStudent(match);
+          const match = unique.find((u) => u.id === String(preselectedStudent));
+          if (match) {
+            setSelectedStudent(match);
+            setSelectedSkill(
+              preselectedSkill
+                ? resolveTeachingSkill([preselectedSkill, ...match.skills], teachingSkills)
+                : resolveTeachingSkill(match.skills, teachingSkills)
+            );
+          }
+        } else if (preselectedSkill) {
+          setSelectedSkill(resolveTeachingSkill([preselectedSkill], teachingSkills));
         }
       })
-      .catch(() => setConnections([]))
-      .finally(() => setConnectionsLoading(false));
-  }, [user?.id, preselectedStudent]);
+      .catch(() => {
+        if (active) setConnections([]);
+      })
+      .finally(() => {
+        if (active) setConnectionsLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [user?.id, preselectedStudent, preselectedSkill]);
+
+  const skillOptions = buildSkillOptions(teachingSkills, selectedStudent, selectedSkill);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (!selectedStudent || !selectedSkill || !date || !time) {
-      setError("Please fill in all fields");
+    const validationError = validateScheduleForm({
+      selectedStudent,
+      selectedSkill,
+      date,
+      time,
+    });
+    if (validationError) {
+      setError(validationError);
       return;
     }
 
@@ -73,12 +104,16 @@ export default function ScheduleSession() {
 
     try {
       const scheduledTime = new Date(`${date}T${time}`).toISOString();
-      await api.scheduleLiveSession({
+      const payload = {
         student_id: selectedStudent.id,
         skill: selectedSkill,
         scheduled_time: scheduledTime,
         duration_minutes: duration,
-      });
+      };
+      if (title.trim()) payload.title = title.trim();
+      if (description.trim()) payload.description = description.trim();
+
+      await api.scheduleLiveSession(payload);
       setSuccess(true);
       setTimeout(() => navigate("/live-sessions"), 1500);
     } catch (err) {
@@ -88,7 +123,8 @@ export default function ScheduleSession() {
     }
   };
 
-  const minDate = new Date().toISOString().split("T")[0];
+  const now = new Date();
+  const minDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
 
   return (
     <div className="max-w-2xl mx-auto space-y-6">
@@ -137,7 +173,11 @@ export default function ScheduleSession() {
                     <button
                       key={c.id}
                       type="button"
-                      onClick={() => { setSelectedStudent(c); setSelectedSkill(c.skill); }}
+                      onClick={() => {
+                        setSelectedStudent(c);
+                        setSelectedSkill(resolveTeachingSkill(c.skills, teachingSkills));
+                        setError("");
+                      }}
                       className={`w-full flex items-center gap-3 p-3 rounded-xl border transition-colors ${
                         selectedStudent?.id === c.id
                           ? "border-brand-400 dark:border-brand-600 bg-brand-50 dark:bg-brand-900/20"
@@ -145,9 +185,11 @@ export default function ScheduleSession() {
                       }`}
                     >
                       <Avatar src={c.photo} name={c.name} size="sm" color="brand" />
-                      <div className="text-left min-w-0">
-                        <p className="text-sm font-medium text-stone-900 dark:text-stone-100">{c.name}</p>
-                        <p className="text-xs text-stone-500 dark:text-stone-400">{c.skill}</p>
+                      <div className="text-left min-w-0 flex-1">
+                        <p className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">{c.name}</p>
+                        <p className="text-xs text-stone-500 dark:text-stone-400 truncate">
+                          {c.skills.join(", ") || "Connected student"}
+                        </p>
                       </div>
                       {selectedStudent?.id === c.id && (
                         <CircleCheck size={18} className="text-brand-500 ml-auto flex-shrink-0" />
@@ -167,10 +209,45 @@ export default function ScheduleSession() {
                 className="input-base w-full"
               >
                 <option value="">Select a skill...</option>
-                {teachingSkills.map((s) => (
-                  <option key={s.skill_name} value={s.skill_name}>{s.skill_name}</option>
+                {skillOptions.map((skillName) => (
+                  <option key={skillName} value={skillName}>{skillName}</option>
                 ))}
               </select>
+              {selectedStudent?.skills?.length > 0 && (
+                <p className="mt-2 text-xs text-stone-500 dark:text-stone-400">
+                  Connected skill{selectedStudent.skills.length > 1 ? "s" : ""} for {selectedStudent.name}:{" "}
+                  <span className="font-medium text-stone-700 dark:text-stone-300">
+                    {selectedStudent.skills.join(", ")}
+                  </span>
+                </p>
+              )}
+            </Card>
+
+            {/* Session details */}
+            <Card className="p-5 space-y-4">
+              <h3 className="card-title">Session Details <span className="text-xs font-normal text-stone-400">(optional)</span></h3>
+              <div>
+                <label className="text-xs font-medium text-stone-500 dark:text-stone-400 mb-1 block">Session Title</label>
+                <input
+                  type="text"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  maxLength={120}
+                  placeholder="e.g. Python Functions & Decorators"
+                  className="input-base w-full"
+                />
+              </div>
+              <div>
+                <label className="text-xs font-medium text-stone-500 dark:text-stone-400 mb-1 block">Description</label>
+                <textarea
+                  value={description}
+                  onChange={(e) => setDescription(e.target.value)}
+                  rows={2}
+                  maxLength={500}
+                  placeholder="Topics or goals to cover in this session..."
+                  className="input-base w-full resize-none"
+                />
+              </div>
             </Card>
 
             {/* Date & Time */}
