@@ -24,10 +24,13 @@ class LiveSession(Document):
     events: list[dict] = Field(default_factory=list)
 
     # recording
-    recording_status: Literal["idle", "recording"] = "idle"
+    recording_status: Literal["idle", "recording", "partial"] = "idle"
     recording_file_id: Optional[str] = None  # GridFS file ID
     recording_duration_seconds: Optional[int] = None
     recording_shared_with_student: bool = True
+    recording_has_audio: Optional[bool] = None
+    recording_is_partial: bool = False
+    recording_upload_id: Optional[str] = None
 
     # screen sharing & captured snapshots
     screen_share_used: bool = False
@@ -37,6 +40,20 @@ class LiveSession(Document):
     whiteboard_data: list[dict] = Field(default_factory=list)
     transcript: list[dict] = Field(default_factory=list)
     ai_notes: Optional[str] = None
+
+    # automatic background notes pipeline (Phase 3)
+    notes_status: Literal["not_started", "queued", "processing", "done", "failed"] = "not_started"
+    notes_stage: Optional[Literal["transcribing", "ocr", "summarizing", "rendering"]] = None
+    notes_error: Optional[str] = None
+    notes_warnings: list[str] = Field(default_factory=list)
+    notes_started_at: Optional[datetime] = None
+    notes_finished_at: Optional[datetime] = None
+    notes_sources: dict = Field(
+        default_factory=lambda: {"audio": False, "screen": False, "whiteboard": False, "chat": False}
+    )
+    notes_json: Optional[dict] = None
+    notes_pdf_gridfs_id: Optional[str] = None
+    notes_notified: bool = False
 
     # attendance & engagement
     attendance: list[dict] = Field(default_factory=list)

@@ -130,6 +130,10 @@ class User(Document):
     cached_matches: Optional[list] = None
     cached_matches_updated_at: Optional[datetime] = None
     cached_matches_signature: Optional[str] = None
+    # Hash of every input that can change a match score (requester skills +
+    # candidate set + candidate rating/experience/video inputs). A cached match
+    # list is served only while this hash still matches.
+    cached_matches_inputs_hash: Optional[str] = None
 
     created_at: datetime = Field(default_factory=datetime.utcnow)
     updated_at: datetime = Field(default_factory=datetime.utcnow)

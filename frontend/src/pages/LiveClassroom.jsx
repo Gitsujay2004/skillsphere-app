@@ -17,6 +17,7 @@ import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
+import NotesDownloadButton from "../components/NotesDownloadButton.jsx";
 import {
   Video,
   VideoOff,
@@ -36,6 +37,7 @@ import {
   ZoomOut,
   RotateCcw,
 } from "lucide-react";
+import { showToast } from "../lib/toast.js";
 
 // TURN is optional but required for reliable mobile/cellular sessions. Configure
 // VITE_TURN_URL, VITE_TURN_USER, and VITE_TURN_PASS in frontend/.env.
@@ -149,7 +151,7 @@ function useScreenZoom(containerRef, active, { step = 0.75, min = 1, max = 4, do
 
 // ── Whiteboard ─────────────────────────────────────────────────
 
-const Whiteboard = forwardRef(function Whiteboard({ wsRef, isTeacher }, ref) {
+const Whiteboard = forwardRef(function Whiteboard({ wsRef, isTeacher, onBeforeClear }, ref) {
   const canvasRef = useRef(null);
   const [tool, setTool] = useState("pen");
   const [color, setColor] = useState(COLORS[0]);
@@ -279,6 +281,9 @@ const Whiteboard = forwardRef(function Whiteboard({ wsRef, isTeacher }, ref) {
   }
 
   function handleClear() {
+    if (isTeacher && historyRef.current.length > 0) {
+      try { onBeforeClear?.(); } catch {}
+    }
     const canvas = canvasRef.current;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
@@ -497,6 +502,7 @@ export default function LiveClassroom() {
   const [activePanel, setActivePanel] = useState(() => (typeof window !== "undefined" && window.innerWidth >= 1024 ? "chat" : "wb"));
   const [mainTab, setMainTab] = useState("screen");
   const [classStarted, setClassStarted] = useState(false);
+  const [classNotStartedReason, setClassNotStartedReason] = useState(null);
   const [endingClass, setEndingClass] = useState(false);
   const [endedMessage, setEndedMessage] = useState(null);
   const [screenSharing, setScreenSharing] = useState(false);
@@ -728,6 +734,7 @@ export default function LiveClassroom() {
     recordingDuration,
     recordingError,
     recordedBlobUrl,
+    audioLevels,
     startRecording,
     stopRecording,
     uploadRecording,
@@ -743,7 +750,16 @@ export default function LiveClassroom() {
     onRecordingStateChange: notifyRecordingState,
   });
 
-  const sessionIsLive = classStarted || session?.effective_status === "live";
+  const sessionIsLive = classStarted || session?.status === "live";
+  const snapshotIntervalSeconds = Math.max(
+    5,
+    Number(
+      session?.capture_config?.snapshot_interval_seconds
+      || import.meta.env.VITE_SNAPSHOT_INTERVAL_SECONDS
+      || 15
+    ) || 15
+  );
+  const snapshotIntervalMs = snapshotIntervalSeconds * 1000;
 
   useEffect(() => {
     if (!isTeacher || !sessionIsLive) return;
@@ -782,6 +798,39 @@ export default function LiveClassroom() {
     };
   }, [liveSessionId]);
 
+  useEffect(() => {
+    if (!session || session.status !== "scheduled" || sessionEndedRef.current) return;
+    let cancelled = false;
+    const id = setInterval(async () => {
+      try {
+        const data = await api.getLiveSession(liveSessionId);
+        if (cancelled) return;
+        setSession(data);
+        if (data.status === "live") {
+          setClassStarted(true);
+          setClassNotStartedReason(null);
+          if (data.class_started_at) {
+            const startedMs = Date.parse(data.class_started_at);
+            if (!Number.isNaN(startedMs)) classStartedAtRef.current = startedMs;
+          }
+        } else if (data.status === "completed" || data.status === "cancelled" || data.status === "expired") {
+          sessionEndedRef.current = true;
+          setEndedMessage(
+            data.status === "cancelled"
+              ? "This session was cancelled."
+              : "This session has already ended."
+          );
+        }
+      } catch {
+        // Keep waiting; the next poll may recover.
+      }
+    }, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [liveSessionId, session?.status]);
+
   async function loadSession() {
     setLoading(true);
     try {
@@ -789,6 +838,7 @@ export default function LiveClassroom() {
       setSession(data);
       setTitle(`${data.skill} — Live Classroom`);
       setClassStarted(data.status === "live");
+      if (data.status === "live") setClassNotStartedReason(null);
       if (data.class_started_at) {
         const startedMs = Date.parse(data.class_started_at);
         if (!Number.isNaN(startedMs)) classStartedAtRef.current = startedMs;
@@ -827,6 +877,39 @@ export default function LiveClassroom() {
       clearTimeout(reconnectTimerRef.current);
       reconnectTimerRef.current = null;
     }
+  }
+  function hardCleanupAll(reason = "") {
+    intentionalHangupRef.current = true;
+    clearReconnectTimer();
+    clearSnapshotTimers();
+    if (snapshotTimerRef.current) { clearInterval(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    if (whiteboardTimerRef.current) { clearInterval(whiteboardTimerRef.current); whiteboardTimerRef.current = null; }
+    try { wsRef.current?.close(); } catch {}
+    wsRef.current = null;
+    try { screenTrackRef.current?.stop(); } catch {}
+    screenTrackRef.current = null;
+    screenAudioTrackRef.current = null;
+    screenSendersRef.current = [];
+    try { screenShareStreamRef.current?.getTracks?.().forEach((t) => t.stop()); } catch {}
+    screenShareStreamRef.current = null;
+    setScreenSharing(false);
+    try { localStreamRef.current?.getTracks?.().forEach((t) => t.stop()); } catch {}
+    localStreamRef.current = null;
+    try { pcRef.current?.close(); } catch {}
+    pcRef.current = null;
+    if (localVideoRef.current) localVideoRef.current.srcObject = null;
+    if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
+    if (remoteScreenVideoRef.current) remoteScreenVideoRef.current.srcObject = null;
+    if (localScreenVideoRef.current) localScreenVideoRef.current.srcObject = null;
+    if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    remoteCameraStreamRef.current = null;
+    remoteScreenStreamRef.current = null;
+    remoteAudioStreamRef.current = null;
+    inCallRef.current = false;
+    setInCall(false);
+    setPeerConnected(false);
+    setWsStatus("disconnected");
+    if (reason) console.debug("hardCleanupAll:", reason);
   }
 
   function reconcileRemoteVideoTracks() {
@@ -1569,24 +1652,33 @@ export default function LiveClassroom() {
         }
       } else if (data.type === "class_started") {
         setClassStarted(true);
-      } else if (data.type === "class_ended") {
+        setClassNotStartedReason(null);
+      } else if (data.type === "teacher_disconnected") {
+        setMediaNotice({
+          type: "info",
+          text: data.message || "The teacher disconnected. Waiting for them to return.",
+        });
+      } else if (data.type === "teacher_reconnected") {
+        setMediaNotice({ type: "success", text: "The teacher is back online." });
+      } else if (data.type === "class_ended" || data.type === "session_ended") {
+        if (sessionEndedRef.current) return;
         sessionEndedRef.current = true;
         setClassStarted(false);
-        const message = data.message || "The teacher has ended this class.";
+        const message = data.message || (data.type === "session_ended" ? "Class ended by teacher. Your notes are being prepared." : "The teacher has ended this class.");
         const curSession = sessionRef.current;
-        hangup();
+        hardCleanupAll("session_ended");
+        showToast(message);
         const isStudent = curSession?.my_role === "student";
-        navigate("/hub", {
-          state: {
-            endedMessage: message,
-            rateSession: isStudent
-              ? {
+        navigate("/live-sessions", {
+          state: isStudent
+            ? {
+                rateSession: {
                   id: liveSessionId,
                   skill: curSession?.skill,
                   teacherName: curSession?.other_user?.name,
-                }
-              : null,
-          },
+                },
+              }
+            : undefined,
         });
       } else if (data.type === "recording_status") {
         setRemoteRecordingStatus(data.recording_status || "idle");
@@ -1616,9 +1708,20 @@ export default function LiveClassroom() {
         intentional: intentionalHangupRef.current,
         inCall: inCallRef.current,
       });
-      if (terminal) {
+      if (ev.code === 4409) {
+        setClassStarted(false);
+        setClassNotStartedReason(ev.reason || "Class has not started");
+        setMediaNotice({ type: "info", text: ev.reason || "Class has not started" });
+        hangup();
+        return;
+      }
+      if (terminal || ev.code === 4410) {
+        if (sessionEndedRef.current) { setWsStatus("disconnected"); return; }
         sessionEndedRef.current = true;
         setWsStatus("disconnected");
+        hardCleanupAll("ws_closed_terminal");
+        showToast(ev.code === 4410 ? "Class ended by teacher. Your notes are being prepared." : "Class ended.");
+        navigate("/live-sessions");
         return;
       }
       if (!intentionalHangupRef.current && !sessionEndedRef.current && inCallRef.current) {
@@ -1641,6 +1744,12 @@ export default function LiveClassroom() {
   // ── WebRTC ──
   async function joinCall() {
     if (inCallRef.current) return;
+    const currentSession = sessionRef.current || session;
+    if (!classStarted && currentSession?.status !== "live") {
+      setClassNotStartedReason("Class has not started");
+      setMediaNotice({ type: "info", text: "Class has not started. Waiting for the teacher to start it." });
+      return;
+    }
     if (typeof RTCPeerConnection === "undefined") {
       setMediaNotice({
         type: "error",
@@ -1827,15 +1936,18 @@ export default function LiveClassroom() {
         const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
         if (!blob) return null;
 
-        const offset = classStartedAtRef.current
-          ? Math.max(0, Math.round((Date.now() - classStartedAtRef.current) / 1000))
+        const offsetMs = classStartedAtRef.current
+          ? Math.max(0, Date.now() - classStartedAtRef.current)
           : null;
+        const offset = offsetMs !== null ? Math.round(offsetMs / 1000) : null;
 
         const fd = new FormData();
         fd.append("file", blob, `snapshot_${Date.now()}.jpg`);
-        fd.append("source", source);
+        fd.append("source", "screen");
+        fd.append("capture_source", source);
         fd.append("type", "screen");
         if (offset !== null) fd.append("offset_seconds", String(offset));
+        if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
         if (customLabel) fd.append("label", customLabel);
 
         const res = await api.uploadScreenSnapshot(liveSessionId, fd);
@@ -1883,16 +1995,19 @@ export default function LiveClassroom() {
         const blob = await whiteboard.capturePng();
         if (!blob) return null;
 
-        const offset = classStartedAtRef.current
-          ? Math.max(0, Math.round((Date.now() - classStartedAtRef.current) / 1000))
+        const offsetMs = classStartedAtRef.current
+          ? Math.max(0, Date.now() - classStartedAtRef.current)
           : null;
+        const offset = offsetMs !== null ? Math.round(offsetMs / 1000) : null;
 
         const fd = new FormData();
         fd.append("file", blob, `whiteboard_${Date.now()}.png`);
-        fd.append("source", source);
+        fd.append("source", "whiteboard");
+        fd.append("capture_source", source);
         fd.append("type", "whiteboard");
         fd.append("label", "Whiteboard");
         if (offset !== null) fd.append("offset_seconds", String(offset));
+        if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
 
         const res = await api.uploadScreenSnapshot(liveSessionId, fd);
         lastWhiteboardStrokeCountRef.current = whiteboard.getStrokeCount();
@@ -1926,9 +2041,9 @@ export default function LiveClassroom() {
     }, 1500);
     snapshotTimerRef.current = setInterval(() => {
       captureScreenSnapshot("auto", "Screen Share Snapshot");
-    }, 10000);
+    }, snapshotIntervalMs);
     return () => clearSnapshotTimers();
-  }, [isTeacher, screenSharing, remoteScreenSharing, captureScreenSnapshot]);
+  }, [isTeacher, screenSharing, remoteScreenSharing, captureScreenSnapshot, snapshotIntervalMs]);
 
   useEffect(() => {
     if (!isTeacher || !sessionIsLive) {
@@ -1945,14 +2060,14 @@ export default function LiveClassroom() {
       if (strokeCount > 0 && strokeCount !== lastWhiteboardStrokeCountRef.current) {
         captureWhiteboardSnapshot("auto");
       }
-    }, 60000);
+    }, snapshotIntervalMs);
     return () => {
       if (whiteboardTimerRef.current) {
         clearInterval(whiteboardTimerRef.current);
         whiteboardTimerRef.current = null;
       }
     };
-  }, [isTeacher, sessionIsLive, captureWhiteboardSnapshot]);
+  }, [isTeacher, sessionIsLive, captureWhiteboardSnapshot, snapshotIntervalMs]);
 
   async function handleScreenShare() {
     if (screenSharing) {
@@ -1967,13 +2082,23 @@ export default function LiveClassroom() {
     setMediaNotice(null);
     let stream = null;
     try {
+      const preferredConstraints = {
+        video: { cursor: "always" },
+        audio: {
+          systemAudio: "include",
+          suppressLocalAudioPlayback: true,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+      };
       try {
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: "always" }, audio: true });
+        stream = await navigator.mediaDevices.getDisplayMedia(preferredConstraints);
       } catch (constraintErr) {
         if (constraintErr.name === "NotAllowedError" || constraintErr.name === "AbortError") {
           throw constraintErr;
         }
-        stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: { cursor: "always" }, audio: true });
       }
 
       const videoTrack = stream.getVideoTracks()[0];
@@ -1991,6 +2116,12 @@ export default function LiveClassroom() {
       screenShareStreamRef.current = stream;
       screenTrackRef.current = videoTrack;
       screenAudioTrackRef.current = audioTrack;
+      if (!audioTrack) {
+        setMediaNotice({
+          type: "warning",
+          text: "Tab audio not shared. Share a Chrome Tab and tick 'Also share tab audio'",
+        });
+      }
 
       if (localScreenVideoRef.current) {
         localScreenVideoRef.current.srcObject = stream;
@@ -2119,7 +2250,9 @@ export default function LiveClassroom() {
     try {
       await api.updateLiveSessionStatus(liveSessionId, "live");
       if (!classStartedAtRef.current) classStartedAtRef.current = Date.now();
+      setSession((s) => (s ? { ...s, status: "live" } : s));
       setClassStarted(true);
+      setClassNotStartedReason(null);
       autoStartedRecRef.current = true;
       const ok = await startRecording();
       debugLog("[Recording] start-class recording result:", ok);
@@ -2133,7 +2266,10 @@ export default function LiveClassroom() {
 
   async function handleEndClass() {
     if (!session || !isTeacher) return;
+    const ok = window.confirm("End class for everyone? Notes will be generated automatically.");
+    if (!ok) return;
     setEndingClass(true);
+    setMediaNotice({ type: "info", text: "Saving recording..." });
     clearSnapshotTimers();
     if (whiteboardTimerRef.current) {
       clearInterval(whiteboardTimerRef.current);
@@ -2160,19 +2296,15 @@ export default function LiveClassroom() {
         console.error("[Snapshot] final whiteboard capture failed:", wbErr);
       }
 
-      // notify the other participant BEFORE closing our socket
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(JSON.stringify({ type: "end_class" }));
-      }
-
       await api.updateLiveSessionStatus(liveSessionId, "completed");
-      hangup();
-      navigate("/hub", { state: { endedMessage: "Class ended. This session has been marked as completed." } });
+      hardCleanupAll("teacher_end");
+      navigate("/live-sessions");
     } catch (err) {
       sessionEndedRef.current = false;
       setMediaNotice({ type: "error", text: err.message || "Could not end class." });
     } finally {
       setEndingClass(false);
+      setMediaNotice((m) => (m?.text === "Saving recording..." ? null : m));
     }
   }
 
@@ -2215,16 +2347,35 @@ export default function LiveClassroom() {
 
   if (endedMessage) {
     return (
-      <div className="py-16 text-center space-y-4">
+      <div className="max-w-md mx-auto py-16 text-center space-y-5">
         <div>
           <p className="section-title mb-2">{endedMessage}</p>
           <p className="text-sm text-stone-500 dark:text-stone-400">This classroom is closed and cannot be re-entered.</p>
         </div>
-        <div className="flex items-center justify-center gap-3">
-          <Link to={`/classroom/${liveSessionId}/notes`} className="btn-primary inline-block">
+
+        <div className="p-4 rounded-2xl bg-stone-50 dark:bg-stone-800/60 border border-stone-200 dark:border-stone-700 text-left space-y-3">
+          <p className="text-xs font-semibold uppercase tracking-wider text-stone-500 dark:text-stone-400">
             Session Notes & PDF
+          </p>
+          <NotesDownloadButton
+            liveSessionId={liveSessionId}
+            skill={session?.skill}
+            variant="primary"
+            className="w-full justify-center"
+          />
+        </div>
+
+        <div className="flex items-center justify-center gap-3">
+          <Link
+            to={`/classroom/${liveSessionId}/notes`}
+            className="px-4 py-2 text-sm font-medium rounded-xl border border-brand-200 dark:border-brand-700 text-brand-600 dark:text-brand-400 hover:bg-brand-50 dark:hover:bg-brand-900/20"
+          >
+            View Notes & PDF
           </Link>
-          <Link to="/hub" className="px-4 py-2 text-sm font-medium rounded-xl border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800">
+          <Link
+            to="/hub"
+            className="px-4 py-2 text-sm font-medium rounded-xl border border-stone-200 dark:border-stone-700 text-stone-700 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800"
+          >
             Back to Hub
           </Link>
         </div>
@@ -2253,6 +2404,27 @@ export default function LiveClassroom() {
                 {isRecording
                   ? `REC ${formatRecordingDuration(recordingDuration)}`
                   : "Recording"}
+              </span>
+            )}
+            {isTeacher && isRecording && (
+              <span
+                className="inline-flex items-center gap-2 text-[10px] font-medium px-2 py-1 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
+                title={`Mic ${Math.round(audioLevels.mic * 100)}%, tab ${Math.round(audioLevels.tab * 100)}%`}
+              >
+                <span>Mic</span>
+                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-stone-300 dark:bg-stone-600">
+                  <span
+                    className="block h-full rounded-full bg-mint-500 transition-[width] duration-150"
+                    style={{ width: `${Math.round(audioLevels.mic * 100)}%` }}
+                  />
+                </span>
+                <span>Tab</span>
+                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-stone-300 dark:bg-stone-600">
+                  <span
+                    className="block h-full rounded-full bg-brand-500 transition-[width] duration-150"
+                    style={{ width: `${Math.round(audioLevels.tab * 100)}%` }}
+                  />
+                </span>
               </span>
             )}
             {recordingStatus === "uploading" && (
@@ -2290,12 +2462,20 @@ export default function LiveClassroom() {
               <Button variant="danger" size="sm" onClick={handleEndClass} loading={endingClass}>{endingClass ? "Ending..." : "End Class"}</Button>
             )}
             {!classStarted && session.status === "completed" && (
-              <Link
-                to={`/classroom/${liveSessionId}/notes`}
-                className="text-xs font-medium text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 px-3 py-1.5 rounded-lg border border-brand-200 dark:border-brand-700"
-              >
-                {session.has_notes ? "View Notes & PDF" : "Session Notes"}
-              </Link>
+              <>
+                <NotesDownloadButton
+                  liveSessionId={liveSessionId}
+                  skill={session.skill}
+                  variant="secondary"
+                  size="sm"
+                />
+                <Link
+                  to={`/classroom/${liveSessionId}/notes`}
+                  className="text-xs font-medium text-brand-600 dark:text-brand-400 hover:text-brand-700 dark:hover:text-brand-300 px-3 py-1.5 rounded-lg border border-brand-200 dark:border-brand-700"
+                >
+                  {session.has_notes ? "View Notes & PDF" : "Session Notes"}
+                </Link>
+              </>
             )}
             <Link to="/hub" className="text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium">
               Back to Hub
@@ -2395,13 +2575,26 @@ export default function LiveClassroom() {
 
               {!inCall ? (
                 <div className="flex flex-col items-center justify-center gap-3 h-full py-8 px-4 text-center">
-                  <Button variant="success" onClick={joinCall}>
-                    <Video size={18} />
-                    Join Video
-                  </Button>
-                  <p className="text-xs text-stone-400">
-                    Connect audio, camera, and real-time screen sharing
-                  </p>
+                  {classStarted ? (
+                    <>
+                      <Button variant="success" onClick={joinCall}>
+                        <Video size={18} />
+                        Join Video
+                      </Button>
+                      <p className="text-xs text-stone-400">
+                        Connect audio, camera, and real-time screen sharing
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-medium text-stone-200">
+                        {classNotStartedReason || "Class has not started"}
+                      </p>
+                      <p className="text-xs text-stone-400">
+                        Waiting for the teacher to start the class...
+                      </p>
+                    </>
+                  )}
                 </div>
               ) : (
                 <>
@@ -2701,7 +2894,12 @@ export default function LiveClassroom() {
             } ${
               activePanel === "wb" ? "flex" : "hidden lg:flex"
             }`}>
-              <Whiteboard ref={whiteboardRef} wsRef={wsRef} isTeacher={isTeacher} />
+              <Whiteboard
+                ref={whiteboardRef}
+                wsRef={wsRef}
+                isTeacher={isTeacher}
+                onBeforeClear={() => captureWhiteboardSnapshot("auto")}
+              />
             </div>
           </div>
 

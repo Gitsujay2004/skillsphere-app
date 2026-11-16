@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import os
@@ -12,13 +13,15 @@ from bson.errors import InvalidId
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Form, HTTPException, UploadFile, File, WebSocket, WebSocketDisconnect, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel
+from pymongo import ReturnDocument
 
 from app.models.user import User
 from app.models.live_session import LiveSession
 from app.models.review import Review
+from app.core.config import settings
 from app.core.security import get_current_user
 from app.core.database import get_gridfs_bucket
-from app.services import video_processing
+from app.services import local_notes, video_processing
 
 router = APIRouter()
 
@@ -246,6 +249,15 @@ async def _finalize_live_session(ls: LiveSession) -> None:
     ls.updated_at = now
     await ls.save()
 
+    try:
+        disconnected = any(
+            isinstance(event, dict) and event.get("type") == "teacher_disconnect_timeout"
+            for event in (ls.events or [])
+        )
+        await video_processing.finalize_recording(str(ls.id), partial=disconnected)
+    except Exception:
+        logger.exception("Failed to finalize recording for live session %s", ls.id)
+
     # learning progress: count the session toward the student's skill progress.
     # Reuse the student's learning-list spelling when the session skill is an
     # alias ("java programing" vs "Java") so we do not create a stale second
@@ -264,6 +276,39 @@ async def _finalize_live_session(ls: LiveSession) -> None:
         await increment_progress(ls.student_id, progress_skill)
     except Exception:
         logger.exception("Failed to increment skill progress for student %s on skill %s", ls.student_id, ls.skill)
+
+
+async def end_session(
+    live_session_id: str,
+    reason: str,
+    *,
+    user_id=None,
+) -> Optional[LiveSession]:
+    """Single shared end-of-class flow used by teacher End and auto-end.
+
+    Finalizes attendance/engagement, probes/finalizes the recording, then
+    enqueues exactly one automatic notes job. Safe to call more than once.
+    """
+    ls = await LiveSession.get(live_session_id)
+    if not ls:
+        return None
+
+    if ls.ended_at is None:
+        already_logged = any(
+            isinstance(event, dict) and event.get("type") == "class_ended"
+            for event in (ls.events or [])[-3:]
+        )
+        if not already_logged:
+            _append_event(ls, "class_ended", user_id=user_id, reason=reason)
+        await _finalize_live_session(ls)
+        ls = await LiveSession.get(live_session_id) or ls
+
+    try:
+        await local_notes.enqueue_notes_job(str(ls.id))
+    except Exception:
+        logger.exception("Session %s: could not enqueue automatic notes job", ls.id)
+
+    return ls
 
 
 async def _live_session_dict(ls: LiveSession, user: User) -> dict:
@@ -291,13 +336,28 @@ async def _live_session_dict(ls: LiveSession, user: User) -> dict:
     for idx, snap in enumerate(raw_snapshots):
         snap_id = str(snap.get("id") or snap.get("file_id") or idx)
         snap_type = snap.get("type") or "screen"
+        raw_source = str(snap.get("source") or "").lower()
+        capture_source = snap.get("capture_source")
+        if raw_source in ("manual", "auto"):
+            capture_source = capture_source or raw_source
+            source = snap_type
+        else:
+            source = raw_source or snap_type
+            capture_source = capture_source or "auto"
+        offset_seconds = snap.get("offset_seconds")
+        t_offset_ms = snap.get("t_offset_ms")
+        if t_offset_ms is None and isinstance(offset_seconds, (int, float)):
+            t_offset_ms = int(offset_seconds * 1000)
         serialized_snapshots.append({
             "id": snap_id,
             "file_id": str(snap.get("file_id") or ""),
             "type": snap_type,
-            "offset_seconds": snap.get("offset_seconds"),
+            "offset_seconds": offset_seconds,
+            "t_offset_ms": t_offset_ms,
+            "filename": snap.get("filename") or "",
             "label": snap.get("label") or f"{'Whiteboard' if snap_type == 'whiteboard' else 'Shared Screen'} Snapshot #{idx + 1}",
-            "source": snap.get("source") or "auto",
+            "source": source,
+            "capture_source": capture_source,
             "captured_at": snap.get("captured_at"),
             "width": snap.get("width"),
             "height": snap.get("height"),
@@ -322,13 +382,26 @@ async def _live_session_dict(ls: LiveSession, user: User) -> dict:
         "recording_status": ls.recording_status,
         "has_recording": bool(ls.recording_file_id),
         "recording_duration_seconds": getattr(ls, "recording_duration_seconds", None),
+        "recording_has_audio": getattr(ls, "recording_has_audio", None),
+        "recording_is_partial": bool(getattr(ls, "recording_is_partial", False)),
         "recording_shared_with_student": shared_with_student,
         "can_view_recording": bool(ls.recording_file_id) and (is_teacher or shared_with_student),
         "screen_share_used": bool(getattr(ls, "screen_share_used", False) or serialized_snapshots),
         "snapshot_count": len(serialized_snapshots),
+        "capture_config": {
+            "snapshot_interval_seconds": max(5, int(getattr(settings, "snapshot_interval_seconds", 15) or 15)),
+            "max_snapshots_per_session": max(1, int(getattr(settings, "max_snapshots_per_session", 400) or 400)),
+        },
         "screen_snapshots": serialized_snapshots,
         "transcript": getattr(ls, "transcript", None) or [],
         "has_notes": bool(ls.ai_notes),
+        "notes_status": getattr(ls, "notes_status", "not_started"),
+        "notes_stage": getattr(ls, "notes_stage", None),
+        "notes_error": getattr(ls, "notes_error", None),
+        "notes_warnings": getattr(ls, "notes_warnings", None) or [],
+        "notes_sources": getattr(ls, "notes_sources", None) or {
+            "audio": False, "screen": False, "whiteboard": False, "chat": False
+        },
         "ended_at": _ensure_utc_naive(ls.ended_at).isoformat() + "Z" if ls.ended_at else None,
         "my_role": "teacher" if is_teacher else "student",
         "attendance": enriched_attendance,
@@ -548,6 +621,38 @@ async def schedule_live_session(body: ScheduleBody, user: User = Depends(get_cur
     return await _live_session_dict(ls, user)
 
 
+def _status_transition_conflict(current_status: str, requested_status: str) -> str:
+    """User-facing reason for a rejected live-session status transition."""
+    if requested_status == "live":
+        if current_status == "live":
+            return "Class has already started"
+        return "This session has already ended and cannot be restarted"
+
+    if requested_status == "completed":
+        if current_status == "scheduled":
+            return "Class has not started yet"
+        if current_status == "completed":
+            return "Class has already ended"
+        if current_status == "cancelled":
+            return "This session was cancelled and cannot be completed"
+        return "This session has expired and cannot be completed"
+
+    if requested_status == "cancelled":
+        if current_status == "live":
+            return "Cannot cancel a class that is already live; end the class instead"
+        if current_status == "completed":
+            return "Class has already ended and cannot be cancelled"
+        if current_status == "cancelled":
+            return "This session has already been cancelled"
+        return "This session has expired and cannot be cancelled"
+
+    return "Invalid session status transition"
+
+
+async def _reload_after_conflict(live_session_id: str, fallback: LiveSession) -> LiveSession:
+    return await LiveSession.get(live_session_id) or fallback
+
+
 @router.put("/{live_session_id}/status")
 async def update_live_session_status(
     live_session_id: str,
@@ -560,22 +665,58 @@ async def update_live_session_status(
         raise HTTPException(status_code=403, detail="Only the teacher can update the session status")
 
     room_id = ls.room_id or str(ls.id)
+    collection = LiveSession.get_motor_collection()
+    session_oid = ObjectId(str(ls.id))
 
     if body.status == "live":
-        if ls.status in ("completed", "cancelled", "expired"):
-            raise HTTPException(status_code=409, detail="This session has already ended and cannot be restarted")
-        ls.status = "live"
-        ls.recording_status = "recording"
-        if not ls.class_started_at:
-            ls.class_started_at = datetime.utcnow()
-        _append_event(ls, "class_started", user_id=user.id)
-        ls.updated_at = datetime.utcnow()
-        await ls.save()
+        now = datetime.utcnow()
+        _append_event(ls, "class_started", user_id=user.id, when=now)
+        updated = await collection.find_one_and_update(
+            {"_id": session_oid, "status": "scheduled"},
+            {
+                "$set": {
+                    "status": "live",
+                    "recording_status": "recording",
+                    "class_started_at": ls.class_started_at or now,
+                    "updated_at": now,
+                },
+                "$push": {"events": {"$each": [ls.events[-1]], "$slice": -1000}},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            current = await _reload_after_conflict(live_session_id, ls)
+            raise HTTPException(
+                status_code=409,
+                detail=_status_transition_conflict(current.status, "live"),
+            )
+        ls = await LiveSession.get(live_session_id)
         await classroom_manager.broadcast(room_id, {"type": "class_started", "from": str(user.id)})
         await classroom_manager.broadcast(room_id, {"type": "recording_status", "recording_status": "recording"})
     elif body.status == "completed":
-        _append_event(ls, "class_ended", user_id=user.id)
-        await _finalize_live_session(ls)
+        now = datetime.utcnow()
+        _append_event(ls, "class_ended", user_id=user.id, when=now)
+        updated = await collection.find_one_and_update(
+            {"_id": session_oid, "status": "live"},
+            {
+                "$set": {
+                    "status": "completed",
+                    "recording_status": "idle",
+                    "updated_at": now,
+                },
+                "$push": {"events": {"$each": [ls.events[-1]], "$slice": -1000}},
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            current = await _reload_after_conflict(live_session_id, ls)
+            raise HTTPException(
+                status_code=409,
+                detail=_status_transition_conflict(current.status, "completed"),
+            )
+        ls = await LiveSession.get(live_session_id)
+        await end_session(live_session_id, "teacher_ended", user_id=user.id)
+        ls = await LiveSession.get(live_session_id) or ls
         # Terminate the WebRTC room: notify the other participant and close their
         # signaling socket, and retire the room_id from the manager.
         await _close_classroom_room(
@@ -584,9 +725,18 @@ async def update_live_session_status(
             exclude=str(user.id),
         )
     else:
-        ls.status = body.status
-        ls.updated_at = datetime.utcnow()
-        await ls.save()
+        updated = await collection.find_one_and_update(
+            {"_id": session_oid, "status": "scheduled"},
+            {"$set": {"status": "cancelled", "updated_at": datetime.utcnow()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not updated:
+            current = await _reload_after_conflict(live_session_id, ls)
+            raise HTTPException(
+                status_code=409,
+                detail=_status_transition_conflict(current.status, "cancelled"),
+            )
+        ls = await LiveSession.get(live_session_id)
 
     # notify the other participant
     from app.models.notification import Notification
@@ -722,11 +872,15 @@ async def _load_session_snapshot_images(ls: LiveSession, tz_offset_minutes: int 
         if not raw_bytes:
             continue
         snap_type = snap.get("type") or "screen"
+        raw_source = snap.get("source")
+        capture_source = snap.get("capture_source") or (
+            raw_source if raw_source in ("manual", "auto") else "auto"
+        )
         images.append({
             "bytes": raw_bytes,
             "type": snap_type,
             "label": snap.get("label") or f"{'Whiteboard' if snap_type == 'whiteboard' else 'Shared Screen'} Snapshot #{idx + 1}",
-            "source": snap.get("source") or "auto",
+            "source": capture_source,
             "offset_seconds": snap.get("offset_seconds"),
             "captured_at": _format_iso_local(snap.get("captured_at"), tz_offset_minutes) or str(snap.get("captured_at") or ""),
         })
@@ -754,6 +908,33 @@ def _parse_optional_bool(raw: Optional[str]) -> Optional[bool]:
     return None
 
 
+def _clean_recording_upload_id(raw: Optional[str]) -> Optional[str]:
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{6,64}", value) else ""
+
+
+def _recording_content_type(file: UploadFile, fallback: Optional[str] = None) -> Optional[str]:
+    allowed = {
+        "audio/webm",
+        "audio/mp4",
+        "audio/ogg",
+        "video/webm",
+        "video/mp4",
+        "video/ogg",
+    }
+    for raw in (file.content_type, fallback, "audio/webm"):
+        content_type = str(raw or "").strip()
+        if not content_type:
+            continue
+        if content_type.split(";")[0].strip().lower() in allowed:
+            return content_type
+    return None
+
+
 # ── Recording upload, access & streaming (GridFS) ────────────────
 
 @router.post("/{live_session_id}/recording/upload")
@@ -762,18 +943,26 @@ async def upload_live_session_recording(
     file: UploadFile = File(...),
     duration_seconds: Optional[str] = Form(None),
     share_with_student: Optional[str] = Form(None),
+    upload_id: Optional[str] = Form(None),
     user: User = Depends(get_current_user),
 ):
     ls = await _require_participant(live_session_id, user)
+    if user.id != ls.teacher_id:
+        raise HTTPException(status_code=403, detail="Only the teacher can upload the classroom recording")
 
     if not file or not file.filename:
         raise HTTPException(status_code=400, detail="No file provided")
+    clean_upload_id = _clean_recording_upload_id(upload_id)
+    if clean_upload_id == "":
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    content_type = _recording_content_type(file)
+    if not content_type:
+        raise HTTPException(status_code=400, detail="Unsupported recording content type")
 
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Empty file")
 
-    content_type = file.content_type or "video/webm"
     lowered_ct = content_type.lower()
     ext = ".mp4" if "mp4" in lowered_ct else ".ogg" if "ogg" in lowered_ct else ".webm"
     logger.info(
@@ -784,7 +973,7 @@ async def upload_live_session_recording(
     file_id = await gridfs.upload_from_stream(
         f"recording_{ls.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}{ext}",
         content,
-        metadata={"contentType": content_type},
+        metadata={"contentType": content_type, "session_id": str(ls.id), "kind": "recording"},
     )
     logger.info("Session %s: recording written to GridFS (file_id=%s)", ls.id, file_id)
 
@@ -793,6 +982,9 @@ async def upload_live_session_recording(
 
     ls.recording_file_id = str(file_id)
     ls.recording_status = "idle"
+    ls.recording_has_audio = None
+    ls.recording_is_partial = False
+    ls.recording_upload_id = None
     if parsed_dur is not None:
         ls.recording_duration_seconds = parsed_dur
     if parsed_shared is not None:
@@ -806,6 +998,19 @@ async def upload_live_session_recording(
     )
     ls.updated_at = datetime.utcnow()
     await ls.save()
+
+    if clean_upload_id:
+        try:
+            await video_processing.cleanup_recording_chunks(str(ls.id), clean_upload_id)
+        except Exception:
+            logger.exception("Session %s: failed to clean up recording chunks", ls.id)
+
+    try:
+        await video_processing.finalize_recording(str(ls.id))
+        ls = await LiveSession.get(live_session_id) or ls
+    except Exception:
+        logger.exception("Session %s: failed to probe uploaded recording", ls.id)
+
     logger.info(
         "Session %s: recording_file_id set to %s (duration=%ss, shared=%s)",
         ls.id, ls.recording_file_id, ls.recording_duration_seconds,
@@ -818,9 +1023,158 @@ async def upload_live_session_recording(
         "recording_status": "idle",
         "has_recording": True,
         "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_audio": getattr(ls, "recording_has_audio", None),
+        "recording_is_partial": bool(getattr(ls, "recording_is_partial", False)),
         "recording_shared_with_student": ls.recording_shared_with_student,
     })
 
+    return await _live_session_dict(ls, user)
+
+
+@router.post("/{live_session_id}/recording/chunk")
+async def upload_live_session_recording_chunk(
+    live_session_id: str,
+    file: UploadFile = File(...),
+    upload_id: str = Form(...),
+    chunk_index: str = Form(...),
+    duration_seconds: Optional[str] = Form(None),
+    content_type: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    if user.id != ls.teacher_id:
+        raise HTTPException(status_code=403, detail="Only the teacher can upload the classroom recording")
+    if ls.status not in ("live", "completed"):
+        raise HTTPException(status_code=409, detail="Recording upload is closed for this session")
+
+    clean_upload_id = _clean_recording_upload_id(upload_id)
+    if not clean_upload_id:
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    parsed_index = _parse_optional_int(chunk_index)
+    if parsed_index is None or parsed_index > 100000:
+        raise HTTPException(status_code=400, detail="Invalid chunk_index")
+    clean_content_type = _recording_content_type(file, content_type)
+    if not clean_content_type:
+        raise HTTPException(status_code=400, detail="Unsupported recording content type")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Empty recording chunk")
+    max_chunk = max(1, int(getattr(settings, "recording_chunk_max_bytes", 8 * 1024 * 1024) or 8 * 1024 * 1024))
+    if len(content) > max_chunk:
+        raise HTTPException(status_code=400, detail=f"Recording chunk exceeds {max_chunk} bytes")
+
+    gridfs = get_gridfs_bucket()
+    find = getattr(gridfs, "find", None)
+    delete = getattr(gridfs, "delete", None)
+    if callable(find) and callable(delete):
+        cursor = find({
+            "metadata.kind": "recording_chunk",
+            "metadata.session_id": str(ls.id),
+            "metadata.upload_id": clean_upload_id,
+            "metadata.chunk_index": parsed_index,
+        })
+        result = cursor.to_list(length=None) if hasattr(cursor, "to_list") else cursor
+        import inspect as _inspect
+        if _inspect.isawaitable(result):
+            result = await result
+        for doc in result or []:
+            if isinstance(doc, dict) and doc.get("_id") is not None:
+                try:
+                    delete_result = delete(doc["_id"])
+                    if _inspect.isawaitable(delete_result):
+                        await delete_result
+                except Exception:
+                    pass
+
+    parsed_dur = _parse_optional_int(duration_seconds)
+    file_id = await gridfs.upload_from_stream(
+        f"recording_chunk_{ls.id}_{clean_upload_id}_{parsed_index}.bin",
+        content,
+        metadata={
+            "contentType": clean_content_type,
+            "kind": "recording_chunk",
+            "session_id": str(ls.id),
+            "upload_id": clean_upload_id,
+            "chunk_index": parsed_index,
+            "duration_seconds": parsed_dur,
+        },
+    )
+    logger.info(
+        "Session %s: recording chunk %s/%s stored (file_id=%s, %d bytes)",
+        ls.id, clean_upload_id, parsed_index, file_id, len(content),
+    )
+
+    if ls.recording_upload_id != clean_upload_id:
+        ls.recording_has_audio = None
+    ls.recording_status = "recording"
+    ls.recording_upload_id = clean_upload_id
+    ls.recording_is_partial = False
+    if parsed_dur is not None:
+        ls.recording_duration_seconds = max(parsed_dur, int(ls.recording_duration_seconds or 0))
+    ls.updated_at = datetime.utcnow()
+    await ls.save()
+
+    return {
+        "ok": True,
+        "upload_id": clean_upload_id,
+        "chunk_index": parsed_index,
+        "received_bytes": len(content),
+        "recording_status": ls.recording_status,
+    }
+
+
+@router.post("/{live_session_id}/recording/finalize")
+async def finalize_live_session_recording(
+    live_session_id: str,
+    upload_id: Optional[str] = Form(None),
+    duration_seconds: Optional[str] = Form(None),
+    share_with_student: Optional[str] = Form(None),
+    partial: Optional[str] = Form(None),
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    if user.id != ls.teacher_id:
+        raise HTTPException(status_code=403, detail="Only the teacher can finalize the classroom recording")
+
+    clean_upload_id = _clean_recording_upload_id(upload_id)
+    if clean_upload_id == "":
+        raise HTTPException(status_code=400, detail="Invalid upload_id")
+    parsed_dur = _parse_optional_int(duration_seconds)
+    parsed_shared = _parse_optional_bool(share_with_student)
+    parsed_partial = bool(_parse_optional_bool(partial))
+
+    try:
+        result = await video_processing.finalize_recording(
+            str(ls.id),
+            upload_id=clean_upload_id,
+            partial=parsed_partial,
+            client_duration_seconds=parsed_dur,
+        )
+    except video_processing.SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Live session not found") from exc
+    except video_processing.VideoProcessingError as exc:
+        logger.exception("Session %s: recording finalize failed", ls.id)
+        raise HTTPException(status_code=500, detail="Could not finalize recording") from exc
+
+    ls = await LiveSession.get(live_session_id) or ls
+    if parsed_shared is not None:
+        ls.recording_shared_with_student = parsed_shared
+        ls.updated_at = datetime.utcnow()
+        await ls.save()
+    if not ls.recording_file_id:
+        raise HTTPException(status_code=404, detail="No recording chunks were uploaded")
+
+    room_id = ls.room_id or str(ls.id)
+    await classroom_manager.broadcast(room_id, {
+        "type": "recording_status",
+        "recording_status": ls.recording_status,
+        "has_recording": True,
+        "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_audio": getattr(ls, "recording_has_audio", None),
+        "recording_is_partial": bool(getattr(ls, "recording_is_partial", False)),
+        "recording_shared_with_student": ls.recording_shared_with_student,
+    })
     return await _live_session_dict(ls, user)
 
 
@@ -967,19 +1321,53 @@ async def upload_screen_snapshot(
     live_session_id: str,
     file: UploadFile = File(...),
     label: Optional[str] = Form(None),
-    source: str = Form("manual"),
+    source: str = Form("auto"),
+    capture_source: Optional[str] = Form(None),
     snapshot_type: Optional[str] = Form(None, alias="type"),
     offset_seconds: Optional[str] = Form(None),
+    t_offset_ms: Optional[str] = Form(None),
     user: User = Depends(get_current_user),
 ):
     ls = await _require_participant(live_session_id, user)
     if user.id != ls.teacher_id:
         raise HTTPException(status_code=403, detail="Only the teacher can capture classroom snapshots")
+    if ls.status != "live":
+        raise HTTPException(status_code=409, detail="Snapshots can only be captured while the class is live")
 
-    clean_type = "whiteboard" if str(snapshot_type or "").strip().lower() == "whiteboard" else "screen"
+    snapshots = list(getattr(ls, "screen_snapshots", None) or [])
+    max_snapshots = max(1, int(getattr(settings, "max_snapshots_per_session", 400) or 400))
+    if len(snapshots) >= max_snapshots:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Snapshot limit reached for this session ({max_snapshots})",
+        )
+
+    raw_source = str(source or "").strip().lower()
+    raw_type = str(snapshot_type or "").strip().lower()
+    if raw_source in ("screen", "whiteboard"):
+        clean_type = raw_source
+        trigger = str(capture_source or "auto").strip().lower()
+    elif raw_source in ("manual", "auto"):
+        trigger = raw_source
+        clean_type = "whiteboard" if raw_type == "whiteboard" else "screen"
+    else:
+        clean_type = "whiteboard" if raw_type == "whiteboard" else "screen"
+        trigger = str(capture_source or "auto").strip().lower()
+    if clean_type not in ("screen", "whiteboard"):
+        clean_type = "screen"
+    if trigger not in ("manual", "auto"):
+        trigger = "auto"
+
     parsed_offset = _parse_optional_int(offset_seconds)
-    if parsed_offset is None:
+    parsed_ms = _parse_optional_int(t_offset_ms)
+    if parsed_ms is not None:
+        parsed_offset = parsed_ms // 1000
+    elif parsed_offset is not None:
+        parsed_ms = parsed_offset * 1000
+    else:
         parsed_offset = _offset_seconds(ls)
+        if parsed_offset is not None:
+            parsed_ms = parsed_offset * 1000
 
     if not file:
         raise HTTPException(status_code=400, detail="No snapshot image provided")
@@ -987,13 +1375,16 @@ async def upload_screen_snapshot(
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty snapshot file")
-    if len(raw_bytes) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Snapshot image exceeds 5 MB limit")
+    max_bytes = max(1, int(getattr(settings, "max_snapshot_file_bytes", 5 * 1024 * 1024) or 5 * 1024 * 1024))
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(status_code=400, detail=f"Snapshot image exceeds {max_bytes // (1024 * 1024)} MB limit")
 
     try:
         from PIL import Image
 
         with Image.open(io.BytesIO(raw_bytes)) as img:
+            if str(img.format or "").upper() not in ("JPEG", "PNG"):
+                raise ValueError("Unsupported snapshot format")
             rgb = img.convert("RGB")
             rgb.thumbnail((1440, 1440))
             width, height = rgb.size
@@ -1001,15 +1392,16 @@ async def upload_screen_snapshot(
             rgb.save(buf, format="JPEG", quality=85)
             jpeg_bytes = buf.getvalue()
     except Exception as exc:
-        raise HTTPException(status_code=400, detail="Invalid snapshot image file") from exc
+        raise HTTPException(status_code=400, detail="Invalid snapshot image file (expected JPEG or PNG)") from exc
 
+    original_name = os.path.basename(str(file.filename or "").replace("\\", "/")).replace("\x00", "").strip()
+    safe_filename = original_name[:120] or f"snapshot_{clean_type}_{uuid.uuid4().hex[:8]}.jpg"
     snap_id = uuid.uuid4().hex[:16]
     captured_at = datetime.utcnow().isoformat() + "Z"
-    clean_source = "manual" if str(source).lower() == "manual" else "auto"
     default_label = (
-        f"Whiteboard Snapshot #{len(ls.screen_snapshots or []) + 1}"
+        f"Whiteboard Snapshot #{len(snapshots) + 1}"
         if clean_type == "whiteboard"
-        else f"Shared Screen Snapshot #{len(ls.screen_snapshots or []) + 1}"
+        else f"Shared Screen Snapshot #{len(snapshots) + 1}"
     )
     clean_label = (label or "").strip()[:120] or default_label
 
@@ -1017,7 +1409,7 @@ async def upload_screen_snapshot(
     file_id = await gridfs.upload_from_stream(
         f"snapshot_{clean_type}_{ls.id}_{snap_id}.jpg",
         jpeg_bytes,
-        metadata={"contentType": "image/jpeg"},
+        metadata={"contentType": "image/jpeg", "session_id": str(ls.id), "kind": "snapshot"},
     )
     logger.info(
         "Session %s: stored %s snapshot %s (file_id=%s, offset=%ss, %d bytes)",
@@ -1028,26 +1420,20 @@ async def upload_screen_snapshot(
         "id": snap_id,
         "file_id": str(file_id),
         "type": clean_type,
+        "source": clean_type,
+        "capture_source": trigger,
         "offset_seconds": parsed_offset,
+        "t_offset_ms": parsed_ms,
+        "filename": safe_filename,
         "captured_at": captured_at,
         "captured_by": str(user.id),
         "label": clean_label,
-        "source": clean_source,
         "content_type": "image/jpeg",
         "width": width,
         "height": height,
     }
 
-    snapshots = list(getattr(ls, "screen_snapshots", None) or [])
     snapshots.append(snap_entry)
-    if len(snapshots) > 60:
-        # Preserve manual captures first when trimming excessive auto snapshots
-        manual = [s for s in snapshots if s.get("source") == "manual"]
-        auto = [s for s in snapshots if s.get("source") != "manual"]
-        keep_auto = max(0, 60 - len(manual))
-        snapshots = (auto[-keep_auto:] if keep_auto else []) + manual[-60:]
-        snapshots.sort(key=lambda s: s.get("captured_at") or "")
-
     ls.screen_snapshots = snapshots
     if clean_type == "screen":
         ls.screen_share_used = True
@@ -1058,9 +1444,12 @@ async def upload_screen_snapshot(
         "id": snap_id,
         "file_id": str(file_id),
         "type": clean_type,
+        "source": clean_type,
+        "capture_source": trigger,
         "offset_seconds": parsed_offset,
+        "t_offset_ms": parsed_ms,
+        "filename": safe_filename,
         "label": clean_label,
-        "source": clean_source,
         "captured_at": captured_at,
         "width": width,
         "height": height,
@@ -1119,6 +1508,47 @@ async def get_screen_snapshot_image(
 
 # ── AI Session Notes ─────────────────────────────────────────────
 
+def _effective_notes_status(ls: LiveSession) -> str:
+    status = getattr(ls, "notes_status", "not_started") or "not_started"
+    if status == "not_started" and (getattr(ls, "notes_json", None) or getattr(ls, "ai_notes", None)):
+        return "done"
+    return status
+
+
+def _notes_sources_view(ls: LiveSession) -> dict:
+    stored = getattr(ls, "notes_sources", None)
+    sources = {
+        "audio": bool((stored or {}).get("audio")),
+        "screen": bool((stored or {}).get("screen")),
+        "whiteboard": bool((stored or {}).get("whiteboard")),
+        "chat": bool((stored or {}).get("chat")),
+    }
+    if not any(sources.values()):
+        snapshots = getattr(ls, "screen_snapshots", None) or []
+        sources["audio"] = bool(
+            getattr(ls, "recording_has_audio", None) or getattr(ls, "transcript", None)
+        )
+        sources["chat"] = bool(getattr(ls, "transcript", None))
+        sources["screen"] = any((s.get("type") or "screen") != "whiteboard" for s in snapshots)
+        sources["whiteboard"] = any((s.get("type") or "screen") == "whiteboard" for s in snapshots)
+    return sources
+
+
+@router.get("/{live_session_id}/notes/status")
+async def get_session_notes_status(
+    live_session_id: str,
+    user: User = Depends(get_current_user),
+):
+    ls = await _require_participant(live_session_id, user)
+    return {
+        "status": _effective_notes_status(ls),
+        "stage": getattr(ls, "notes_stage", None),
+        "error": getattr(ls, "notes_error", None),
+        "sources": _notes_sources_view(ls),
+        "warnings": getattr(ls, "notes_warnings", None) or [],
+    }
+
+
 @router.get("/{live_session_id}/notes")
 async def get_session_notes(
     live_session_id: str,
@@ -1126,23 +1556,51 @@ async def get_session_notes(
     tz_offset_minutes: int = Query(0),
 ):
     ls = await _require_participant(live_session_id, user)
-    if not ls.ai_notes:
-        raise HTTPException(status_code=404, detail="No notes generated for this session")
-    try:
-        notes = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
-    except json.JSONDecodeError:
-        notes = {"description": str(ls.ai_notes)}
+    status = _effective_notes_status(ls)
+
+    if status in ("queued", "processing"):
+        stage = getattr(ls, "notes_stage", None) or status
+        raise HTTPException(
+            status_code=409,
+            detail=f"Notes are still being generated ({stage}). Please try again shortly.",
+        )
+    if status == "failed":
+        raise HTTPException(
+            status_code=500,
+            detail=f"Notes generation failed: {getattr(ls, 'notes_error', None) or 'unknown error'}",
+        )
+
+    notes = getattr(ls, "notes_json", None)
     if not isinstance(notes, dict):
-        notes = {"description": str(notes)}
+        notes = None
+    if notes is None and ls.ai_notes:
+        try:
+            notes = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
+        except json.JSONDecodeError:
+            notes = {"description": str(ls.ai_notes)}
+    if not isinstance(notes, dict):
+        notes = {"description": str(notes)} if notes else None
+
+    if not notes:
+        if status == "not_started":
+            raise HTTPException(status_code=404, detail="No notes generated for this session")
+        raise HTTPException(status_code=404, detail="Notes are not available for this session")
 
     from app.services.session_notes import basic_session_notes, enrich_session_notes
 
+    notes = local_notes.ensure_notes_schema(notes)
     base = await basic_session_notes(ls, tz_offset_minutes)
     merged = {**base, **{k: v for k, v in notes.items() if k not in ("date", "time")}}
     enriched = await enrich_session_notes(
         ls, merged, tz_offset_minutes, viewer_is_teacher=(user.id == ls.teacher_id)
     )
-    return {"notes": enriched, "skill": ls.skill}
+    return {
+        "notes": enriched,
+        "skill": ls.skill,
+        "status": "done" if status == "done" else status,
+        "sources": _notes_sources_view(ls),
+        "warnings": getattr(ls, "notes_warnings", None) or [],
+    }
 
 
 async def _run_local_notes_pipeline(ls: LiveSession, tz_offset_minutes: int = 0) -> dict:
@@ -1220,50 +1678,173 @@ async def _run_local_notes_pipeline(ls: LiveSession, tz_offset_minutes: int = 0)
     return notes
 
 
-@router.post("/{live_session_id}/notes/generate")
+@router.post("/{live_session_id}/notes/generate", status_code=202)
 async def generate_session_notes(
     live_session_id: str,
     user: User = Depends(get_current_user),
     tz_offset_minutes: int = Query(0),
     force: bool = Query(False),
 ):
+    """Queue the automatic notes job (idempotent).
+
+    Only ``failed`` or ``not_started`` sessions start a new job. While queued or
+    processing, or once done, the current status is returned unchanged.
+    """
     ls = await _require_participant(live_session_id, user)
-    from app.services.session_notes import basic_session_notes, enrich_session_notes
 
-    viewer_is_teacher = user.id == ls.teacher_id
+    queued_now, _ = await local_notes.enqueue_notes_job(str(ls.id))
+    ls = await LiveSession.get(live_session_id) or ls
+    return {
+        "status": _effective_notes_status(ls),
+        "stage": getattr(ls, "notes_stage", None),
+        "error": getattr(ls, "notes_error", None),
+        "sources": _notes_sources_view(ls),
+        "warnings": getattr(ls, "notes_warnings", None) or [],
+        "queued_now": bool(queued_now),
+        "live_session_id": str(ls.id),
+    }
 
-    if ls.ai_notes and not force:
-        try:
-            existing = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
-            if isinstance(existing, dict):
-                base = await basic_session_notes(ls, tz_offset_minutes)
-                merged = {**base, **{k: v for k, v in existing.items() if k not in ("date", "time")}}
-                enriched = await enrich_session_notes(
-                    ls, merged, tz_offset_minutes, viewer_is_teacher=viewer_is_teacher
-                )
-                return {"notes": enriched, "skill": ls.skill, "cached": True}
-        except json.JSONDecodeError:
-            pass
 
-    try:
-        notes = await _run_local_notes_pipeline(ls, tz_offset_minutes)
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.exception("Session %s: local notes pipeline failed", live_session_id)
-        raise HTTPException(status_code=500, detail=f"Note generation failed: {str(e)}")
+_notes_pdf_locks: dict[str, asyncio.Lock] = {}
 
-    if not notes:
-        raise HTTPException(status_code=500, detail="Could not generate session notes")
 
-    ls.ai_notes = json.dumps(notes)
-    ls.updated_at = datetime.utcnow()
-    await ls.save()
+def _notes_pdf_download_name(ls: LiveSession) -> str:
+    from app.services.notes_pdf import notes_pdf_filename
 
-    enriched = await enrich_session_notes(
-        ls, notes, tz_offset_minutes, viewer_is_teacher=viewer_is_teacher
+    return notes_pdf_filename(
+        getattr(ls, "skill", "") or "",
+        getattr(ls, "ended_at", None) or getattr(ls, "scheduled_time", None),
     )
-    return {"notes": enriched, "skill": ls.skill, "cached": False}
+
+
+def _notes_pdf_headers(filename: str) -> dict:
+    from urllib.parse import quote
+
+    ascii_name = filename.encode("ascii", "ignore").decode("ascii").strip()
+    if not ascii_name.lower().endswith(".pdf"):
+        ascii_name = "SkillSphere-Notes-Session.pdf"
+    encoded = quote(filename, safe="")
+    return {
+        "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}",
+        "Content-Type": "application/pdf",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+
+
+async def _stream_stored_notes_pdf(file_id: str, filename: str):
+    bucket = get_gridfs_bucket()
+    if bucket is None:
+        raise HTTPException(status_code=503, detail="Stored notes PDF storage is unavailable")
+    try:
+        oid = ObjectId(str(file_id))
+    except (InvalidId, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=500, detail="Stored notes PDF reference is invalid") from exc
+    try:
+        stream = await bucket.open_download_stream(oid)
+    except Exception as exc:
+        logger.exception("Stored notes PDF %s could not be opened", file_id)
+        raise HTTPException(status_code=500, detail="Stored notes PDF is unavailable") from exc
+
+    total_length = getattr(stream, "length", None)
+    headers = _notes_pdf_headers(filename)
+    if isinstance(total_length, int) and total_length > 0:
+        headers["Content-Length"] = str(total_length)
+
+    async def _iter_pdf():
+        try:
+            while True:
+                chunk = await stream.read(256 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            close = getattr(stream, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    return StreamingResponse(_iter_pdf(), media_type="application/pdf", headers=headers)
+
+
+async def _lazy_render_legacy_notes_pdf(ls: LiveSession, user: User, tz_offset_minutes: int) -> Optional[str]:
+    existing = getattr(ls, "notes_pdf_gridfs_id", None)
+    if existing:
+        return str(existing)
+    if getattr(ls, "notes_json", None) or not getattr(ls, "ai_notes", None):
+        return None
+
+    lock = _notes_pdf_locks.setdefault(str(ls.id), asyncio.Lock())
+    async with lock:
+        refreshed = await LiveSession.get(str(ls.id))
+        if refreshed is not None:
+            ls = refreshed
+        existing = getattr(ls, "notes_pdf_gridfs_id", None)
+        if existing:
+            return str(existing)
+        if getattr(ls, "notes_json", None) or not getattr(ls, "ai_notes", None):
+            return None
+
+        from app.services.local_notes import (
+            ensure_notes_schema,
+            select_gallery_images,
+        )
+        from app.services.notes_pdf import notes_pdf_filename, render_notes_pdf
+        from app.services.session_notes import basic_session_notes, enrich_session_notes
+
+        raw_notes = ls.ai_notes
+        try:
+            parsed = json.loads(raw_notes) if isinstance(raw_notes, str) else raw_notes
+        except Exception:
+            parsed = {"description": str(raw_notes)}
+        if not isinstance(parsed, dict):
+            parsed = {"description": str(parsed)}
+
+        projection = ensure_notes_schema(parsed)
+        base = await basic_session_notes(ls, tz_offset_minutes)
+        merged = {**base, **{k: v for k, v in projection.items() if k not in ("date", "time")}}
+        enriched = await enrich_session_notes(
+            ls, merged, tz_offset_minutes, viewer_is_teacher=(user.id == ls.teacher_id)
+        )
+        enriched["sources"] = _notes_sources_view(ls)
+        enriched["warnings"] = getattr(ls, "notes_warnings", None) or []
+        snapshot_images = await _load_session_snapshot_images(ls, tz_offset_minutes)
+        gallery = select_gallery_images(snapshot_images, [])
+
+        try:
+            pdf_bytes = await asyncio.to_thread(
+                render_notes_pdf, enriched, getattr(ls, "skill", "") or "", gallery
+            )
+        except Exception as exc:
+            logger.exception("Session %s: legacy notes PDF rendering failed", ls.id)
+            raise HTTPException(status_code=500, detail="Session notes PDF could not be rendered") from exc
+
+        if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-") or len(pdf_bytes) < 100:
+            raise HTTPException(status_code=500, detail="Session notes PDF rendering produced invalid output")
+
+        bucket = get_gridfs_bucket()
+        if bucket is None:
+            raise HTTPException(status_code=503, detail="Stored notes PDF storage is unavailable")
+        filename = notes_pdf_filename(
+            getattr(ls, "skill", "") or "",
+            getattr(ls, "ended_at", None) or getattr(ls, "scheduled_time", None),
+        )
+        file_id = await bucket.upload_from_stream(
+            filename,
+            pdf_bytes,
+            metadata={"contentType": "application/pdf", "session_id": str(ls.id), "kind": "session_notes_pdf"},
+        )
+        ls.notes_pdf_gridfs_id = str(file_id)
+        if not getattr(ls, "notes_json", None):
+            ls.notes_json = enriched
+        if not getattr(ls, "notes_sources", None):
+            ls.notes_sources = _notes_sources_view(ls)
+        ls.updated_at = datetime.utcnow()
+        await ls.save()
+        logger.info("Session %s: legacy notes PDF lazily rendered and stored (%d bytes)", ls.id, len(pdf_bytes))
+        return str(file_id)
 
 
 @router.get("/{live_session_id}/notes/pdf")
@@ -1273,75 +1854,29 @@ async def download_notes_pdf(
     tz_offset_minutes: int = Query(0),
 ):
     ls = await _require_participant(live_session_id, user)
+    status = _effective_notes_status(ls)
 
-    from app.services.session_notes import (
-        basic_session_notes,
-        enrich_session_notes,
-        generate_notes_pdf,
-        real_session_summary,
-    )
-
-    notes = await basic_session_notes(ls, tz_offset_minutes)
-
-    if ls.ai_notes:
-        try:
-            parsed = json.loads(ls.ai_notes) if isinstance(ls.ai_notes, str) else ls.ai_notes
-            if isinstance(parsed, dict):
-                notes = {**notes, **{k: v for k, v in parsed.items() if k not in ("date", "time")}}
-            else:
-                raise ValueError("ai_notes parsed to non-dict")
-        except Exception:
-            logger.exception("Session %s: ai_notes corrupted, falling back to basic notes", live_session_id)
-    else:
-        summary = await real_session_summary(ls)
-        if summary:
-            notes["description"] = summary
-
-    notes = await enrich_session_notes(
-        ls, notes, tz_offset_minutes, viewer_is_teacher=(user.id == ls.teacher_id)
-    )
-
-    from app.services.local_notes import select_gallery_images
-
-    snapshot_images = await _load_session_snapshot_images(ls, tz_offset_minutes)
-    gallery_images = select_gallery_images(snapshot_images, [])
-
-    try:
-        pdf_bytes = generate_notes_pdf(notes, ls.skill, snapshot_images=gallery_images)
-    except Exception:
-        logger.exception(
-            "Session %s (skill=%r, snapshots=%d): PDF generation failed",
-            live_session_id,
-            ls.skill,
-            len(snapshot_images),
+    if status in ("queued", "processing"):
+        stage = getattr(ls, "notes_stage", None) or status
+        raise HTTPException(
+            status_code=409,
+            detail=f"Notes are still being generated ({stage}). Please try again shortly.",
         )
-        raise HTTPException(status_code=500, detail="PDF generation failed")
-
-    if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-") or len(pdf_bytes) < 100:
-        logger.error(
-            "Session %s (skill=%r): PDF generator returned invalid/empty output (%d bytes)",
-            live_session_id,
-            ls.skill,
-            len(pdf_bytes or b""),
+    if status == "failed":
+        raise HTTPException(
+            status_code=500,
+            detail=f"Notes generation failed: {getattr(ls, 'notes_error', None) or 'unknown error'}",
         )
-        raise HTTPException(status_code=500, detail="PDF generation produced invalid output")
 
-    logger.info(
-        "Session %s: notes PDF generated (%d bytes, %d snapshots)",
-        live_session_id,
-        len(pdf_bytes),
-        len(snapshot_images),
-    )
+    file_id = getattr(ls, "notes_pdf_gridfs_id", None)
+    if not file_id:
+        file_id = await _lazy_render_legacy_notes_pdf(ls, user, tz_offset_minutes)
+    if not file_id:
+        if status == "not_started":
+            raise HTTPException(status_code=409, detail="Session notes PDF is not available yet")
+        raise HTTPException(status_code=409, detail="Session notes PDF is not available for this session")
 
-    safe_skill = "_".join("".join(c if c.isalnum() or c in " -_" else "" for c in (ls.skill or "")).split())
-    safe_skill = safe_skill[:60].strip("_")
-    filename = f"SkillSphere_{safe_skill}_Session_Notes.pdf" if safe_skill else "SkillSphere_Session_Notes.pdf"
-
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return await _stream_stored_notes_pdf(str(file_id), _notes_pdf_download_name(ls))
 
 
 # ── Video → PDF (recorded session pipeline) ──────────────────────
@@ -1358,116 +1893,14 @@ async def _cleanup_paths(*paths: str) -> None:
             await video_processing.cleanup_temp_file(path)
 
 
+@router.get("/{live_session_id}/video-notes/pdf")
 @router.post("/{live_session_id}/video-notes/pdf")
 async def download_video_notes_pdf(
     live_session_id: str,
-    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
+    tz_offset_minutes: int = Query(0),
 ):
-    """
-    Run the recorded-session pipeline (GridFS → FFmpeg → Whisper → Gemini →
-    PDF) and return the generated session-notes PDF as a download.
-
-    Temporary WebM/WAV files are removed as soon as processing finishes (success
-    or failure). The PDF is deleted only after the file response has been sent.
-    """
-    ls = await _require_participant(live_session_id, user)
-
-    if not ls.recording_file_id:
-        raise HTTPException(status_code=404, detail="No recording available for this session")
-
-    video_path = None
-    audio_path = None
-    pdf_path = None
-
-    try:
-        try:
-            video_path = await video_processing.download_recording_to_temp(live_session_id)
-        except video_processing.SessionNotFoundError:
-            raise HTTPException(status_code=404, detail="Live session not found")
-        except video_processing.RecordingNotFoundError:
-            raise HTTPException(status_code=404, detail="No recording available for this session")
-        except video_processing.InvalidRecordingIdError:
-            raise HTTPException(status_code=422, detail="Recording reference is invalid")
-        except video_processing.GridFSFileNotFoundError:
-            raise HTTPException(status_code=404, detail="Recording file not found")
-        except video_processing.VideoProcessingError:
-            raise HTTPException(status_code=500, detail="Failed to retrieve the recording")
-
-        try:
-            audio_path = await video_processing.extract_audio_from_video(video_path)
-        except video_processing.FFmpegNotFoundError:
-            raise HTTPException(status_code=503, detail="Audio processing service is unavailable")
-        except video_processing.AudioExtractionError:
-            raise HTTPException(status_code=422, detail="Failed to extract audio from the recording")
-
-        try:
-            transcript = await video_processing.transcribe_audio(audio_path)
-        except video_processing.WhisperNotAvailableError:
-            raise HTTPException(status_code=503, detail="Transcription service is unavailable")
-        except (video_processing.AudioFileNotFoundError, video_processing.EmptyAudioError):
-            raise HTTPException(status_code=422, detail="Extracted audio is invalid")
-        except video_processing.TranscriptionError:
-            raise HTTPException(status_code=500, detail="Transcription failed")
-
-        if not transcript or not transcript.strip():
-            raise HTTPException(status_code=422, detail="No speech was detected in the recording")
-
-        try:
-            notes = await video_processing.generate_video_notes(transcript)
-        except video_processing.InvalidTranscriptError:
-            raise HTTPException(status_code=422, detail="No speech was detected in the recording")
-        except video_processing.VideoNotesError:
-            raise HTTPException(status_code=503, detail="AI note generation is unavailable")
-
-        from app.services.session_notes import basic_session_notes, enrich_session_notes
-
-        pdf_notes = dict(notes)
-        try:
-            base_meta = await basic_session_notes(ls, 0)
-            enriched_meta = await enrich_session_notes(
-                ls, base_meta, 0, viewer_is_teacher=(user.id == ls.teacher_id)
-            )
-            snapshot_images = await _load_session_snapshot_images(ls, 0)
-            pdf_notes["session_overview"] = base_meta
-            pdf_notes["screen_sharing"] = enriched_meta.get("screen_sharing")
-            pdf_notes["recording_info"] = enriched_meta.get("recording_info")
-            if snapshot_images:
-                pdf_notes["snapshot_images"] = snapshot_images
-        except Exception as exc:
-            logger.warning(
-                "Session %s: could not attach rich metadata to video notes PDF: %s",
-                live_session_id,
-                exc,
-            )
-
-        try:
-            pdf_path = await video_processing.create_video_notes_pdf(pdf_notes)
-        except video_processing.VideoNotesPDFError:
-            raise HTTPException(status_code=500, detail="Failed to generate the notes PDF")
-
-        if not pdf_path or not os.path.exists(pdf_path) or os.path.getsize(pdf_path) == 0:
-            raise HTTPException(status_code=500, detail="Failed to generate the notes PDF")
-
-        background_tasks.add_task(_cleanup_paths, pdf_path)
-        return FileResponse(
-            pdf_path,
-            media_type="application/pdf",
-            filename=_safe_download_filename(ls.skill),
-            background=background_tasks,
-        )
-    except HTTPException:
-        if pdf_path:
-            await video_processing.cleanup_temp_file(pdf_path)
-        raise
-    except Exception:
-        if pdf_path:
-            await video_processing.cleanup_temp_file(pdf_path)
-        logger.exception("Video notes generation failed for session %s", live_session_id)
-        raise HTTPException(status_code=500, detail="Video notes generation failed")
-    finally:
-        await video_processing.cleanup_temp_file(audio_path)
-        await video_processing.cleanup_temp_file(video_path)
+    return await download_notes_pdf(live_session_id, user, tz_offset_minutes)
 
 
 # ── Classroom WebSocket ──────────────────────────────────────────
@@ -1612,11 +2045,9 @@ classroom_manager = ClassroomManager()
 async def _close_classroom_room(room_id: str, message: str, exclude: str = None):
     """Forcefully terminate a WebRTC classroom.
 
-    Sends ``class_ended`` (with a user-facing message) to every participant still
-    connected in the room and then closes their WebSocket signaling channel, so a
-    completed session's room is fully torn down — no peer can linger in a broken
-    classroom and the room_id is retired from the manager (it can never be joined
-    again for another session).
+    Broadcasts ``session_ended`` to participants still connected, then closes
+    their WebSocket signaling channel (code 4410 "Class ended"), so a completed
+    session's room is fully torn down.
     """
     room = classroom_manager.rooms.get(room_id)
     if not room:
@@ -1634,13 +2065,93 @@ async def _close_classroom_room(room_id: str, message: str, exclude: str = None)
         if uid == exclude:
             continue
         try:
-            await ws.send_json({"type": "class_ended", "from": exclude, "message": message})
-            await ws.close(code=4000, reason="Class ended")
+            await ws.send_json({"type": "session_ended", "from": exclude, "message": message})
+            await ws.close(code=4410, reason="Class ended")
         except Exception:
             pass
     classroom_manager.rooms.pop(room_id, None)
     classroom_manager.screen_shares.pop(room_id, None)
     classroom_manager.camera_streams.pop(room_id, None)
+
+
+_teacher_disconnect_tasks: dict[str, asyncio.Task] = {}
+
+
+def _classroom_join_rejection(ls: Optional[LiveSession], user_id) -> Optional[tuple[int, str]]:
+    """Return the WebSocket close code/reason when a user may not join."""
+    if not ls or str(user_id) not in (str(ls.teacher_id), str(ls.student_id)):
+        return 4003, "Not authorized"
+    if ls.status in ("completed", "cancelled", "expired"):
+        return 4004, "This session has already ended"
+    if ls.status != "live":
+        return 4409, "Class has not started"
+    return None
+
+
+def _cancel_teacher_disconnect_end(room_id: str) -> bool:
+    task = _teacher_disconnect_tasks.pop(room_id, None)
+    if task and not task.done():
+        task.cancel()
+        return True
+    return False
+
+
+async def _end_session_after_teacher_disconnect(
+    live_session_id: str,
+    room_id: str,
+    teacher_id,
+    grace_seconds: int,
+) -> None:
+    try:
+        if grace_seconds > 0:
+            await asyncio.sleep(grace_seconds)
+        if str(teacher_id) in (classroom_manager.rooms.get(room_id) or {}):
+            return
+        ls = await LiveSession.get(live_session_id)
+        if not ls or ls.status != "live":
+            return
+        _append_event(ls, "teacher_disconnect_timeout", user_id=teacher_id)
+        ls.updated_at = datetime.utcnow()
+        await ls.save()
+        await end_session(
+            live_session_id,
+            "teacher_disconnect_timeout",
+            user_id=teacher_id,
+        )
+        await _close_classroom_room(
+            room_id,
+            message="The teacher disconnected and the class has ended.",
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception(
+            "teacher disconnect grace failed session=%s room=%s",
+            live_session_id,
+            room_id,
+        )
+    finally:
+        if _teacher_disconnect_tasks.get(room_id) is asyncio.current_task():
+            _teacher_disconnect_tasks.pop(room_id, None)
+
+
+def _schedule_teacher_disconnect_end(
+    live_session_id: str,
+    room_id: str,
+    teacher_id,
+    grace_seconds: int,
+) -> asyncio.Task:
+    _cancel_teacher_disconnect_end(room_id)
+    task = asyncio.create_task(
+        _end_session_after_teacher_disconnect(
+            live_session_id,
+            room_id,
+            teacher_id,
+            grace_seconds,
+        )
+    )
+    _teacher_disconnect_tasks[room_id] = task
+    return task
 
 
 def _ice_summary(candidate) -> str:
@@ -1662,7 +2173,6 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
         return
 
     from jose import jwt, JWTError
-    from app.core.config import settings
 
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
@@ -1684,23 +2194,18 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
         return
 
     ls = await LiveSession.get(live_session_id)
-    if not ls or user.id not in (ls.teacher_id, ls.student_id):
-        logger.warning(
-            "classroom ws rejected session=%s user=%s reason=not_authorized",
-            live_session_id,
-            user_id,
-        )
-        await websocket.close(code=4003, reason="Not authorized")
-        return
-
-    if ls.status in ("completed", "cancelled", "expired"):
+    rejection = _classroom_join_rejection(ls, user_id)
+    if rejection:
+        code, reason = rejection
         logger.info(
-            "classroom ws rejected session=%s user=%s reason=ended status=%s",
+            "classroom ws rejected session=%s user=%s code=%s reason=%s status=%s",
             live_session_id,
             user_id,
-            ls.status,
+            code,
+            reason,
+            getattr(ls, "status", None),
         )
-        await websocket.close(code=4004, reason="This session has already ended")
+        await websocket.close(code=code, reason=reason)
         return
 
     room_id = ls.room_id or str(ls.id)
@@ -1708,7 +2213,7 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
         ls.room_id = room_id
         await ls.save()
 
-    is_teacher = user.id == ls.teacher_id
+    is_teacher = str(user.id) == str(ls.teacher_id)
 
     logger.info(
         "classroom ws connect session=%s room=%s user=%s role=%s status=%s client=%s",
@@ -1721,6 +2226,13 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
     )
 
     await classroom_manager.join(room_id, user_id, websocket)
+
+    if is_teacher and _cancel_teacher_disconnect_end(room_id):
+        await classroom_manager.broadcast(
+            room_id,
+            {"type": "teacher_reconnected"},
+            exclude=user_id,
+        )
 
     # ── record attendance join ──
     now = datetime.utcnow()
@@ -2006,6 +2518,20 @@ async def classroom_ws(websocket: WebSocket, live_session_id: str):
                 "peer_id": user_id,
                 "peer_count": classroom_manager.peer_count(room_id),
             })
+
+            if is_teacher and ls.status == "live":
+                grace_seconds = max(0, int(settings.teacher_disconnect_grace_seconds))
+                await classroom_manager.broadcast(room_id, {
+                    "type": "teacher_disconnected",
+                    "grace_seconds": grace_seconds,
+                    "message": "The teacher disconnected. The class will end if they do not return.",
+                })
+                _schedule_teacher_disconnect_end(
+                    live_session_id,
+                    room_id,
+                    user_id,
+                    grace_seconds,
+                )
     except Exception as exc:
         logger.exception(
             "classroom ws error room=%s user=%s: %s",

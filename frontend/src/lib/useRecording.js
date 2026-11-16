@@ -2,6 +2,16 @@ import { useState, useRef, useCallback, useEffect } from "react";
 import { api } from "./api.js";
 import { selectSupportedAudioRecordingMimeType } from "./liveClassroomUtils.mjs";
 
+const CHUNK_TIMESLICE_MS = 10000;
+const AUDIO_LEVEL_INTERVAL_MS = 250;
+
+function recordingExtension(mimeType) {
+  const mime = String(mimeType || "").toLowerCase();
+  if (mime.includes("mp4")) return "mp4";
+  if (mime.includes("ogg")) return "ogg";
+  return "webm";
+}
+
 /**
  * useRecording — records the classroom audio as a single mixed track.
  *
@@ -9,9 +19,8 @@ import { selectSupportedAudioRecordingMimeType } from "./liveClassroomUtils.mjs"
  * one AudioContext destination (`createMediaStreamSource` -> `createMediaStreamDestination`)
  * and the resulting stream is encoded with MediaRecorder.
  *
- * Audio-only (Opus) keeps long sessions small and reliable to upload. The raw
- * recording is only ever sent to the backend notes pipeline — never served back
- * to a normal frontend user.
+ * Audio is uploaded in ~10 second chunks so a dropped tab loses at most one
+ * chunk. The server concatenates the chunks during finalize and runs ffprobe.
  */
 export function useRecording({
   liveSessionId,
@@ -28,6 +37,7 @@ export function useRecording({
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [recordingError, setRecordingError] = useState(null);
   const [recordedBlobUrl, setRecordedBlobUrl] = useState(null);
+  const [audioLevels, setAudioLevels] = useState({ mic: 0, tab: 0 });
 
   const mediaRecorderRef = useRef(null);
   const chunksRef = useRef([]);
@@ -40,10 +50,17 @@ export function useRecording({
 
   const durationTimerRef = useRef(null);
   const audioSyncTimerRef = useRef(null);
+  const audioLevelTimerRef = useRef(null);
   const audioCtxRef = useRef(null);
   const audioDestRef = useRef(null);
   const audioSourcesRef = useRef(new Map());
   const combinedStreamRef = useRef(null);
+
+  const uploadIdRef = useRef(null);
+  const chunkIndexRef = useRef(0);
+  const chunkQueueRef = useRef(Promise.resolve());
+  const chunkUploadErrorRef = useRef(null);
+  const chunkMimeRef = useRef("");
 
   const setStatus = useCallback(
     (nextStatus) => {
@@ -66,14 +83,19 @@ export function useRecording({
       clearInterval(audioSyncTimerRef.current);
       audioSyncTimerRef.current = null;
     }
+    if (audioLevelTimerRef.current) {
+      clearInterval(audioLevelTimerRef.current);
+      audioLevelTimerRef.current = null;
+    }
     if (combinedStreamRef.current) {
       combinedStreamRef.current.getTracks().forEach((t) => {
         try { t.stop(); } catch {}
       });
       combinedStreamRef.current = null;
     }
-    audioSourcesRef.current.forEach((node) => {
-      try { node.disconnect(); } catch {}
+    audioSourcesRef.current.forEach((entry) => {
+      try { entry.node.disconnect(); } catch {}
+      try { entry.analyser?.disconnect(); } catch {}
     });
     audioSourcesRef.current.clear();
     audioDestRef.current = null;
@@ -81,6 +103,30 @@ export function useRecording({
       try { audioCtxRef.current.close(); } catch {}
       audioCtxRef.current = null;
     }
+    setAudioLevels({ mic: 0, tab: 0 });
+  }, []);
+
+  const readAudioLevel = useCallback(() => {
+    if (audioSourcesRef.current.size === 0) return;
+    let mic = 0;
+    let tab = 0;
+    audioSourcesRef.current.forEach((entry) => {
+      try {
+        entry.analyser.getByteTimeDomainData(entry.data);
+        let sum = 0;
+        for (let i = 0; i < entry.data.length; i += 1) {
+          const value = (entry.data[i] - 128) / 128;
+          sum += value * value;
+        }
+        const level = Math.min(1, Math.sqrt(sum / entry.data.length) * 4);
+        if (entry.kind === "mic") mic = Math.max(mic, level);
+        else tab = Math.max(tab, level);
+      } catch {}
+    });
+    setAudioLevels((prev) => {
+      if (Math.abs(prev.mic - mic) < 0.02 && Math.abs(prev.tab - tab) < 0.02) return prev;
+      return { mic, tab };
+    });
   }, []);
 
   const syncAudioTracks = useCallback(() => {
@@ -91,31 +137,75 @@ export function useRecording({
       try { ctx.resume(); } catch {}
     }
 
-    const candidateTracks = [
-      ...(localStreamRef?.current?.getAudioTracks?.() || []),
-      ...(remoteAudioStreamRef?.current?.getAudioTracks?.() || []),
-      ...(remoteCameraStreamRef?.current?.getAudioTracks?.() || []),
-      ...(remoteScreenStreamRef?.current?.getAudioTracks?.() || []),
-      ...(screenShareStreamRef?.current?.getAudioTracks?.() || []),
-    ];
+    const candidates = [];
+    const addTracks = (stream, kind) => {
+      (stream?.getAudioTracks?.() || []).forEach((track) => candidates.push({ track, kind }));
+    };
+    addTracks(localStreamRef?.current, "mic");
+    addTracks(remoteAudioStreamRef?.current, "tab");
+    addTracks(remoteCameraStreamRef?.current, "tab");
+    addTracks(remoteScreenStreamRef?.current, "tab");
+    addTracks(screenShareStreamRef?.current, "tab");
 
-    const seen = new Set();
-    for (const track of candidateTracks) {
+    const liveIds = new Set();
+    for (const { track, kind } of candidates) {
       if (!track || track.readyState !== "live") continue;
-      if (seen.has(track.id)) continue;
-      seen.add(track.id);
+      liveIds.add(track.id);
       if (audioSourcesRef.current.has(track.id)) continue;
       try {
-        const singleStream = new MediaStream([track]);
-        const srcNode = ctx.createMediaStreamSource(singleStream);
+        const srcNode = ctx.createMediaStreamSource(new MediaStream([track]));
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
         srcNode.connect(dest);
-        audioSourcesRef.current.set(track.id, srcNode);
-        console.log("[Recording] mixed audio track:", track.kind, track.id, track.label || "");
+        srcNode.connect(analyser);
+        audioSourcesRef.current.set(track.id, {
+          node: srcNode,
+          analyser,
+          data: new Uint8Array(analyser.fftSize),
+          kind,
+        });
+        console.log("[Recording] mixed audio track:", kind, track.id, track.label || "");
       } catch (err) {
         console.warn("[Recording] Could not attach audio track:", err);
       }
     }
+
+    for (const [trackId, entry] of audioSourcesRef.current.entries()) {
+      if (liveIds.has(trackId)) continue;
+      try { entry.node.disconnect(); } catch {}
+      try { entry.analyser?.disconnect(); } catch {}
+      audioSourcesRef.current.delete(trackId);
+    }
   }, [localStreamRef, remoteCameraStreamRef, remoteAudioStreamRef, remoteScreenStreamRef, screenShareStreamRef]);
+
+  const enqueueChunk = useCallback(
+    (blob) => {
+      const uploadId = uploadIdRef.current;
+      if (!uploadId || !blob || blob.size === 0) return;
+      const index = chunkIndexRef.current;
+      chunkIndexRef.current += 1;
+      const mime = chunkMimeRef.current || blob.type || "audio/webm";
+      const ext = recordingExtension(mime);
+      const fd = new FormData();
+      fd.append("file", blob, `recording_chunk_${index}.${ext}`);
+      fd.append("upload_id", uploadId);
+      fd.append("chunk_index", String(index));
+      fd.append("duration_seconds", String(Math.max(0, durationRef.current)));
+      fd.append("content_type", mime);
+
+      chunkQueueRef.current = chunkQueueRef.current
+        .then(async () => {
+          try {
+            await api.uploadRecordingChunk(liveSessionId, fd, { keepalive: true });
+          } catch (err) {
+            chunkUploadErrorRef.current = err;
+            console.warn("[Recording] chunk upload failed:", err);
+          }
+        })
+        .catch(() => {});
+    },
+    [liveSessionId]
+  );
 
   const startRecording = useCallback(async () => {
     if (!isTeacher) return false;
@@ -131,6 +221,10 @@ export function useRecording({
     chunksRef.current = [];
     durationRef.current = 0;
     setRecordingDuration(0);
+    uploadIdRef.current = null;
+    chunkIndexRef.current = 0;
+    chunkQueueRef.current = Promise.resolve();
+    chunkUploadErrorRef.current = null;
 
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -145,8 +239,6 @@ export function useRecording({
       }
       const dest = audioCtx.createMediaStreamDestination();
 
-      // Continuous silent carrier keeps the encoder timeline alive even when
-      // both microphones are momentarily silent.
       try {
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
@@ -171,6 +263,7 @@ export function useRecording({
       combinedStreamRef.current = combinedStream;
 
       const mimeType = selectSupportedAudioRecordingMimeType();
+      chunkMimeRef.current = mimeType || "audio/webm";
       let mr;
       try {
         mr = new MediaRecorder(combinedStream, {
@@ -180,13 +273,16 @@ export function useRecording({
       } catch (err) {
         console.warn("[Recording] Preferred audio mime unsupported, using default:", err);
         mr = new MediaRecorder(combinedStream);
+        chunkMimeRef.current = mr.mimeType || combinedStream.getAudioTracks()[0]?.type || "audio/webm";
       }
+
+      uploadIdRef.current = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
 
       mr.ondataavailable = (e) => {
         if (e.data && e.data.size > 0) {
           chunksRef.current.push(e.data);
-          const total = chunksRef.current.reduce((sum, c) => sum + c.size, 0);
-          console.log("[Recording] chunk:", e.data.size, "bytes (total:", total, ")");
+          enqueueChunk(e.data);
+          console.log("[Recording] chunk:", e.data.size, "bytes");
         }
       };
 
@@ -204,7 +300,7 @@ export function useRecording({
         );
       };
 
-      mr.start(1000);
+      mr.start(CHUNK_TIMESLICE_MS);
       mediaRecorderRef.current = mr;
       startedAtRef.current = Date.now();
       setStatus("recording");
@@ -215,6 +311,7 @@ export function useRecording({
       );
 
       audioSyncTimerRef.current = setInterval(syncAudioTracks, 1000);
+      audioLevelTimerRef.current = setInterval(readAudioLevel, AUDIO_LEVEL_INTERVAL_MS);
       durationTimerRef.current = setInterval(() => {
         if (!startedAtRef.current) return;
         const secs = Math.floor((Date.now() - startedAtRef.current) / 1000);
@@ -230,7 +327,7 @@ export function useRecording({
       setStatus("error");
       return false;
     }
-  }, [isTeacher, syncAudioTracks, teardownPipelines, setStatus]);
+  }, [isTeacher, syncAudioTracks, teardownPipelines, setStatus, enqueueChunk, readAudioLevel]);
 
   const stopRecording = useCallback(() => {
     if (stopPromiseRef.current) return stopPromiseRef.current;
@@ -241,7 +338,7 @@ export function useRecording({
         teardownPipelines();
         mediaRecorderRef.current = null;
         if (chunksRef.current.length > 0 && !pendingBlobRef.current) {
-          pendingBlobRef.current = new Blob(chunksRef.current, { type: "audio/webm" });
+          pendingBlobRef.current = new Blob(chunksRef.current, { type: chunkMimeRef.current || "audio/webm" });
         }
         if (statusRef.current === "recording") setStatus("idle");
         stopPromiseRef.current = null;
@@ -263,8 +360,10 @@ export function useRecording({
         mr.removeEventListener("stop", finalize);
         clearTimeout(timeoutId);
 
-        const mime = mr.mimeType || selectSupportedAudioRecordingMimeType() || "audio/webm";
-        const blob = chunksRef.current.length > 0 ? new Blob(chunksRef.current, { type: mime }) : pendingBlobRef.current;
+        const mime = mr.mimeType || chunkMimeRef.current || selectSupportedAudioRecordingMimeType() || "audio/webm";
+        const blob = chunksRef.current.length > 0
+          ? new Blob(chunksRef.current, { type: mime })
+          : pendingBlobRef.current;
         pendingBlobRef.current = blob || null;
         console.log(
           "[Recording] stopped: chunks=%d, blob=%s bytes, duration=%ss, mime=%s",
@@ -302,7 +401,7 @@ export function useRecording({
     async (shareWithStudent = true, options = {}) => {
       let blob = pendingBlobRef.current;
       if (!blob && chunksRef.current.length > 0) {
-        const mime = mediaRecorderRef.current?.mimeType || selectSupportedAudioRecordingMimeType() || "audio/webm";
+        const mime = chunkMimeRef.current || selectSupportedAudioRecordingMimeType() || "audio/webm";
         blob = new Blob(chunksRef.current, { type: mime });
       }
       if (!blob || blob.size < 500) {
@@ -313,34 +412,70 @@ export function useRecording({
       }
 
       setStatus("uploading");
-      const fd = new FormData();
-      const ext = blob.type.includes("mp4") ? "mp4" : blob.type.includes("ogg") ? "ogg" : "webm";
-      fd.append("file", blob, `recording.${ext}`);
-      fd.append("duration_seconds", String(Math.max(1, durationRef.current || 1)));
-      fd.append("share_with_student", String(Boolean(shareWithStudent)));
+      const uploadId = uploadIdRef.current;
+      const duration = Math.max(1, durationRef.current || 1);
+      const ext = recordingExtension(blob.type || chunkMimeRef.current);
 
-      console.log(
-        "[Recording] uploading: session=%s size=%d type=%s duration=%ss",
-        liveSessionId,
-        blob.size,
-        blob.type,
-        durationRef.current
-      );
-
-      try {
-        const result = await api.uploadRecording(liveSessionId, fd, options);
-        console.log(
-          "[Recording] upload complete: has_recording=%s duration=%s",
-          result?.has_recording,
-          result?.recording_duration_seconds
-        );
+      const clearPending = () => {
         chunksRef.current = [];
         pendingBlobRef.current = null;
+        uploadIdRef.current = null;
+        chunkIndexRef.current = 0;
+        chunkUploadErrorRef.current = null;
+        chunkQueueRef.current = Promise.resolve();
         if (blobUrlRef.current) {
           URL.revokeObjectURL(blobUrlRef.current);
           blobUrlRef.current = null;
         }
         setRecordedBlobUrl(null);
+      };
+
+      const uploadLegacy = async () => {
+        const fd = new FormData();
+        fd.append("file", blob, `recording.${ext}`);
+        fd.append("duration_seconds", String(duration));
+        fd.append("share_with_student", String(Boolean(shareWithStudent)));
+        if (uploadId) fd.append("upload_id", uploadId);
+        console.log(
+          "[Recording] uploading full fallback: session=%s size=%d type=%s duration=%ss",
+          liveSessionId,
+          blob.size,
+          blob.type,
+          duration
+        );
+        return api.uploadRecording(liveSessionId, fd, options);
+      };
+
+      try {
+        await chunkQueueRef.current.catch(() => {});
+        let result = null;
+
+        if (uploadId && !chunkUploadErrorRef.current) {
+          const fd = new FormData();
+          fd.append("upload_id", uploadId);
+          fd.append("duration_seconds", String(duration));
+          fd.append("share_with_student", String(Boolean(shareWithStudent)));
+          try {
+            result = await api.finalizeRecording(liveSessionId, fd, options);
+          } catch (err) {
+            console.warn("[Recording] chunk finalize failed; falling back to full upload:", err);
+            chunkUploadErrorRef.current = err;
+          }
+        }
+
+        if (!result || result?.has_recording === false) {
+          result = await uploadLegacy();
+        }
+        if (!result?.has_recording) {
+          throw new Error("The server did not confirm the recording.");
+        }
+
+        console.log(
+          "[Recording] upload complete: has_recording=%s duration=%s",
+          result?.has_recording,
+          result?.recording_duration_seconds
+        );
+        clearPending();
         setRecordingError(null);
         setStatus("saved");
         return result;
@@ -357,6 +492,22 @@ export function useRecording({
     },
     [liveSessionId, setStatus]
   );
+
+  useEffect(() => {
+    const flush = () => {
+      if (statusRef.current !== "recording") return;
+      try { mediaRecorderRef.current?.requestData?.(); } catch {}
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -378,6 +529,7 @@ export function useRecording({
     recordingDuration,
     recordingError,
     recordedBlobUrl,
+    audioLevels,
     startRecording,
     stopRecording,
     uploadRecording,

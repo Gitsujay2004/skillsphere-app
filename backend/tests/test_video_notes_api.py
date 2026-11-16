@@ -1,38 +1,60 @@
-"""API tests for the Stage 6 Video-to-PDF endpoint.
+"""API tests for the stored Session Notes PDF aliases.
 
-The endpoint orchestrates the existing pipeline
-(GridFS download -> FFmpeg extraction -> Whisper transcription -> Gemini notes
--> PDF generation). Every pipeline stage is mocked here: no Whisper model,
-FFmpeg process, MongoDB GridFS operation, or Gemini request runs.
+``GET/POST /api/live-sessions/{id}/video-notes/pdf`` are download-only aliases
+for ``GET /api/live-sessions/{id}/notes/pdf``. No transcription, AI, FFmpeg or
+on-request PDF rendering runs here: the PDF is streamed straight from GridFS.
 
 Run from the backend directory:
 
     venv\\Scripts\\python.exe -m pytest tests/test_video_notes_api.py -v
 """
-import os
-import tempfile
+from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from bson import ObjectId
 
 from app.main import app
 from app.core.security import get_current_user
 from app.routes import live_sessions as live_routes
-from app.services import video_processing
 
 from .conftest import run
 
 ENDPOINT = "/api/live-sessions/{session_id}/video-notes/pdf"
-NOTES = {
-    "title": "Intro to Algebra",
-    "summary": "We solved linear equations.",
-    "key_topics": ["linear equations"],
-    "important_explanations": ["Balance both sides."],
-    "examples": ["x + 2 = 5"],
-    "key_takeaways": ["Isolate the variable."],
-    "questions": [],
-}
+PDF_BYTES = b"%PDF-1.4\n" + (b"stored-pdf-body " * 40)
+
+
+class _FakeGridOut:
+    def __init__(self, data: bytes):
+        self._data = data
+        self._pos = 0
+        self.length = len(data)
+
+    async def read(self, n: int = -1) -> bytes:
+        if self._pos >= self.length:
+            return b""
+        if n is None or n < 0:
+            chunk = self._data[self._pos:]
+            self._pos = self.length
+            return chunk
+        chunk = self._data[self._pos:self._pos + n]
+        self._pos += len(chunk)
+        return chunk
+
+    def close(self):
+        return None
+
+
+class _FakeGridFSBucket:
+    def __init__(self):
+        self.file_id = ObjectId()
+        self.files = {self.file_id: PDF_BYTES}
+
+    async def open_download_stream(self, file_id: ObjectId) -> _FakeGridOut:
+        if file_id not in self.files:
+            raise FileNotFoundError(file_id)
+        return _FakeGridOut(self.files[file_id])
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -50,14 +72,24 @@ def _fake_user(uid="user-teacher"):
 def _fake_session(
     teacher_id="user-teacher",
     student_id="user-student",
-    recording_file_id="507f1f77bcf86cd799439011",
-    skill="Algebra",
+    *,
+    notes_status="done",
+    notes_pdf_gridfs_id=None,
+    notes_json=None,
 ):
     ls = MagicMock()
+    ls.id = ObjectId("507f1f77bcf86cd799439011")
     ls.teacher_id = teacher_id
     ls.student_id = student_id
-    ls.recording_file_id = recording_file_id
-    ls.skill = skill
+    ls.skill = "Algebra"
+    ls.ended_at = datetime(2026, 11, 11, 9, 0, 0)
+    ls.scheduled_time = None
+    ls.notes_status = notes_status
+    ls.notes_stage = None
+    ls.notes_error = None
+    ls.notes_json = notes_json
+    ls.notes_pdf_gridfs_id = notes_pdf_gridfs_id
+    ls.ai_notes = None
     return ls
 
 
@@ -69,335 +101,128 @@ def _logout():
     app.dependency_overrides.pop(get_current_user, None)
 
 
-def _temp_file(suffix, content=b"data"):
-    fd, path = tempfile.mkstemp(suffix=suffix, prefix="test_video_notes_")
-    with os.fdopen(fd, "wb") as f:
-        f.write(content)
-    return path
-
-
-async def _post(session_id="sess-1"):
+async def _request(method: str, session_id="507f1f77bcf86cd799439011"):
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
-        return await client.post(ENDPOINT.format(session_id=session_id))
+        return await client.request(method, ENDPOINT.format(session_id=session_id))
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Success — content type, filename, body, and cleanup
-# ──────────────────────────────────────────────────────────────────────
-def test_successful_video_notes_pdf_download():
+def test_get_alias_streams_stored_notes_pdf():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
-    pdf_path = _temp_file(".pdf", b"%PDF-1.4 test pdf body")
+    bucket = _FakeGridFSBucket()
+    ls = _fake_session(teacher_id=user.id, notes_pdf_gridfs_id=str(bucket.file_id))
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(return_value=audio_path),
-        ), patch.object(
-            video_processing, "transcribe_audio",
-            new=AsyncMock(return_value="Teacher: x plus two equals five."),
-        ), patch.object(
-            video_processing, "generate_video_notes",
-            new=AsyncMock(return_value=NOTES),
-        ), patch.object(
-            video_processing, "create_video_notes_pdf",
-            new=AsyncMock(return_value=pdf_path),
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)), \
+             patch.object(live_routes, "get_gridfs_bucket", return_value=bucket):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
     assert resp.status_code == 200, resp.text
-    assert resp.headers["content-type"].startswith("application/pdf")
-    assert "Algebra_video_notes.pdf" in resp.headers.get("content-disposition", "")
-    assert resp.content.startswith(b"%PDF")
-
-    # Temporary WebM/WAV removed immediately; PDF removed after the response.
-    assert not os.path.exists(video_path)
-    assert not os.path.exists(audio_path)
-    assert not os.path.exists(pdf_path)
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.content == PDF_BYTES
+    disposition = resp.headers.get("content-disposition", "")
+    assert "SkillSphere-Notes-Algebra-2026-11-11.pdf" in disposition
+    assert "filename*=UTF-8''" in disposition
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Nonexistent session
-# ──────────────────────────────────────────────────────────────────────
-def test_nonexistent_session_returns_404():
-    user = _fake_user()
-    download = AsyncMock()
+def test_post_alias_streams_the_same_stored_pdf():
+    bucket = _FakeGridFSBucket()
+    learner = _fake_user("user-student")
+    learner.id = "user-student"
+    ls = _fake_session(student_id=learner.id, notes_pdf_gridfs_id=str(bucket.file_id))
     try:
-        _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=None)
-        ), patch.object(
-            video_processing, "download_recording_to_temp", new=download
-        ):
-            resp = run(_post())
+        _login(learner)
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)), \
+             patch.object(live_routes, "get_gridfs_bucket", return_value=bucket):
+            resp = run(_request("POST"))
     finally:
         _logout()
 
-    assert resp.status_code == 404
-    download.assert_not_awaited()
+    assert resp.status_code == 200, resp.text
+    assert resp.content == PDF_BYTES
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Session without a recording
-# ──────────────────────────────────────────────────────────────────────
-def test_session_without_recording_returns_404():
+def test_queued_notes_return_409_without_rendering():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id, recording_file_id=None)
-    download = AsyncMock()
+    ls = _fake_session(notes_status="queued")
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp", new=download
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
-    assert resp.status_code == 404
-    assert "recording" in resp.json()["detail"].lower()
-    download.assert_not_awaited()
+    assert resp.status_code == 409
+    assert "still being generated" in resp.json()["detail"]
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Forbidden — user is not a participant
-# ──────────────────────────────────────────────────────────────────────
-def test_non_participant_returns_403():
-    user = _fake_user(uid="outsider")
-    ls = _fake_session(teacher_id="user-teacher", student_id="user-student")
-    download = AsyncMock()
-    try:
-        _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp", new=download
-        ):
-            resp = run(_post())
-    finally:
-        _logout()
-
-    assert resp.status_code == 403
-    download.assert_not_awaited()
-
-
-# ──────────────────────────────────────────────────────────────────────
-# Processing-stage failure cleans up temp video/audio and is safe
-# ──────────────────────────────────────────────────────────────────────
-def test_stage_failure_cleans_temp_video_and_audio():
+def test_failed_notes_return_500_with_reason():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
+    ls = _fake_session(notes_status="failed")
+    ls.notes_error = "model unavailable"
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(return_value=audio_path),
-        ), patch.object(
-            video_processing, "transcribe_audio",
-            new=AsyncMock(
-                side_effect=video_processing.TranscriptionError("boom")
-            ),
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
     assert resp.status_code == 500
-    assert "Transcription failed" in resp.json()["detail"]
-    assert not os.path.exists(video_path)
-    assert not os.path.exists(audio_path)
+    assert "model unavailable" in resp.json()["detail"]
 
 
-def test_ffmpeg_unavailable_returns_503_and_cleans_video():
+def test_missing_stored_pdf_returns_409():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
+    ls = _fake_session(notes_status="not_started")
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(
-                side_effect=video_processing.FFmpegNotFoundError("no ffmpeg")
-            ),
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
-    assert resp.status_code == 503
-    assert not os.path.exists(video_path)
+    assert resp.status_code == 409
+    assert "not available" in resp.json()["detail"]
 
 
-def test_empty_transcript_returns_422_without_notes_call():
+def test_invalid_stored_pdf_reference_returns_500():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
-    generate = AsyncMock()
+    ls = _fake_session(notes_pdf_gridfs_id=str(ObjectId()))
+    bucket = _FakeGridFSBucket()
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(return_value=audio_path),
-        ), patch.object(
-            video_processing, "transcribe_audio",
-            new=AsyncMock(return_value="   "),
-        ), patch.object(
-            video_processing, "generate_video_notes", new=generate
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)), \
+             patch.object(live_routes, "get_gridfs_bucket", return_value=bucket):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
-    assert resp.status_code == 422
-    generate.assert_not_awaited()
+    assert resp.status_code == 500
+    assert "unavailable" in resp.json()["detail"]
 
 
-def test_ai_unavailable_returns_503():
+def test_session_not_found_returns_404():
     user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(return_value=audio_path),
-        ), patch.object(
-            video_processing, "transcribe_audio",
-            new=AsyncMock(return_value="some transcript"),
-        ), patch.object(
-            video_processing, "generate_video_notes",
-            new=AsyncMock(side_effect=video_processing.VideoNotesError("down")),
-        ):
-            resp = run(_post())
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=None)):
+            resp = run(_request("POST"))
     finally:
         _logout()
 
-    assert resp.status_code == 503
-    assert not os.path.exists(video_path)
-    assert not os.path.exists(audio_path)
+    assert resp.status_code == 404
 
 
-# ──────────────────────────────────────────────────────────────────────
-# PDF cleanup happens after the file response is sent
-# ──────────────────────────────────────────────────────────────────────
-def test_pdf_cleanup_after_response():
-    user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
-    pdf_path = _temp_file(".pdf", b"%PDF-1.4 body")
+def test_outsider_returns_403():
+    user = _fake_user("user-outsider")
+    ls = _fake_session(notes_pdf_gridfs_id=str(ObjectId()))
     try:
         _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp",
-            new=AsyncMock(return_value=video_path),
-        ), patch.object(
-            video_processing, "extract_audio_from_video",
-            new=AsyncMock(return_value=audio_path),
-        ), patch.object(
-            video_processing, "transcribe_audio",
-            new=AsyncMock(return_value="transcript"),
-        ), patch.object(
-            video_processing, "generate_video_notes",
-            new=AsyncMock(return_value=NOTES),
-        ), patch.object(
-            video_processing, "create_video_notes_pdf",
-            new=AsyncMock(return_value=pdf_path),
-        ):
-            resp = run(_post())
-            # The response was fully sent and the background cleanup already ran.
-            assert resp.status_code == 200
-            assert os.path.exists(pdf_path) is False
+        with patch.object(live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)):
+            resp = run(_request("GET"))
     finally:
         _logout()
 
-
-# ──────────────────────────────────────────────────────────────────────
-# Correct pipeline execution order
-# ──────────────────────────────────────────────────────────────────────
-def test_pipeline_execution_order():
-    user = _fake_user()
-    ls = _fake_session(teacher_id=user.id)
-    video_path = _temp_file(".webm", b"video")
-    audio_path = _temp_file(".wav", b"audio")
-    pdf_path = _temp_file(".pdf", b"%PDF-1.4 body")
-    order = []
-
-    async def _download(session_id):
-        order.append("download")
-        return video_path
-
-    async def _extract(path):
-        order.append("extract")
-        return audio_path
-
-    async def _transcribe(path):
-        order.append("transcribe")
-        return "transcript"
-
-    async def _notes(transcript):
-        order.append("notes")
-        return NOTES
-
-    async def _pdf(notes):
-        order.append("pdf")
-        return pdf_path
-
-    try:
-        _login(user)
-        with patch.object(
-            live_routes.LiveSession, "get", new=AsyncMock(return_value=ls)
-        ), patch.object(
-            video_processing, "download_recording_to_temp", new=_download
-        ), patch.object(
-            video_processing, "extract_audio_from_video", new=_extract
-        ), patch.object(
-            video_processing, "transcribe_audio", new=_transcribe
-        ), patch.object(
-            video_processing, "generate_video_notes", new=_notes
-        ), patch.object(
-            video_processing, "create_video_notes_pdf", new=_pdf
-        ):
-            resp = run(_post())
-    finally:
-        _logout()
-
-    assert resp.status_code == 200
-    assert order == ["download", "extract", "transcribe", "notes", "pdf"]
+    assert resp.status_code == 403

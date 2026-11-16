@@ -6,7 +6,9 @@ import logging
 import shutil
 import subprocess
 import asyncio
+import inspect
 import threading
+from datetime import datetime
 from typing import Any, Optional
 
 from bson import ObjectId
@@ -108,15 +110,15 @@ def _guess_extension(filename: Optional[str], content_type: Optional[str]) -> st
             return ext
     if content_type:
         ct = content_type.split(";")[0].strip().lower()
-        if ct == "video/mp4":
+        if ct in ("video/mp4", "audio/mp4"):
             return ".mp4"
-        if ct == "video/ogg" or ct == "video/ogv":
-            return ".ogv"
+        if ct in ("video/ogg", "video/ogv", "audio/ogg"):
+            return ".ogg"
         if ct == "video/quicktime":
             return ".mov"
         if ct == "video/x-matroska":
             return ".mkv"
-        if ct.startswith("video/webm"):
+        if ct.startswith("video/webm") or ct.startswith("audio/webm"):
             return ".webm"
     return ".webm"
 
@@ -126,6 +128,13 @@ def _find_ffmpeg() -> str:
     if not ffmpeg_path:
         raise FFmpegNotFoundError("FFmpeg is not installed or not available in PATH.")
     return ffmpeg_path
+
+
+def _find_ffprobe() -> str:
+    ffprobe_path = shutil.which("ffprobe")
+    if not ffprobe_path:
+        raise FFmpegNotFoundError("ffprobe is not installed or not available in PATH.")
+    return ffprobe_path
 
 
 async def download_recording_to_temp(live_session_id: str, bucket: Optional[AsyncIOMotorGridFSBucket] = None) -> str:
@@ -217,6 +226,310 @@ async def download_recording_to_temp(live_session_id: str, bucket: Optional[Asyn
     return temp_path
 
 
+async def _run_ffprobe(path: str) -> dict:
+    """Run ffprobe with a hard timeout and return the parsed JSON metadata."""
+    ffprobe_path = _find_ffprobe()
+    process = await asyncio.create_subprocess_exec(
+        ffprobe_path,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(),
+            timeout=max(1, int(getattr(settings, "ffprobe_timeout_seconds", 20) or 20)),
+        )
+    except asyncio.TimeoutError as exc:
+        try:
+            process.kill()
+        except Exception:
+            pass
+        await process.communicate()
+        raise VideoProcessingError("ffprobe timed out.") from exc
+
+    if process.returncode != 0:
+        detail = (stderr or b"").decode("utf-8", errors="replace").strip()
+        raise VideoProcessingError(f"ffprobe failed: {detail[-500:] or 'unknown error'}")
+    try:
+        return json.loads((stdout or b"{}").decode("utf-8", errors="replace"))
+    except (TypeError, ValueError) as exc:
+        raise VideoProcessingError("ffprobe returned invalid JSON.") from exc
+
+
+def _probe_summary(metadata: dict) -> dict:
+    streams = metadata.get("streams") if isinstance(metadata, dict) else None
+    streams = streams if isinstance(streams, list) else []
+    audio_streams = [s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"]
+    duration = None
+    fmt = metadata.get("format") if isinstance(metadata, dict) else None
+    if isinstance(fmt, dict):
+        try:
+            duration = float(fmt.get("duration"))
+        except (TypeError, ValueError):
+            duration = None
+    if duration is None:
+        for stream in streams:
+            if not isinstance(stream, dict):
+                continue
+            try:
+                stream_duration = float(stream.get("duration"))
+            except (TypeError, ValueError):
+                continue
+            duration = max(duration or 0.0, stream_duration)
+    return {
+        "has_audio": bool(audio_streams),
+        "duration_seconds": duration,
+        "streams": [
+            {
+                "index": stream.get("index"),
+                "codec_type": stream.get("codec_type"),
+                "codec_name": stream.get("codec_name"),
+                "duration": stream.get("duration"),
+            }
+            for stream in streams
+            if isinstance(stream, dict)
+        ],
+    }
+
+
+async def _probe_recording_path(path: str) -> dict:
+    summary = _probe_summary(await _run_ffprobe(path))
+    logger.info(
+        "Recording probe: duration=%ss has_audio=%s streams=%s",
+        summary.get("duration_seconds"),
+        summary.get("has_audio"),
+        summary.get("streams"),
+    )
+    return summary
+
+
+async def _finalize_existing_recording(ls: LiveSession, *, partial: bool) -> dict:
+    """Probe the already-finalized GridFS recording and update metadata."""
+    if not ls.recording_file_id:
+        return {
+            "recording_file_id": None,
+            "recording_duration_seconds": ls.recording_duration_seconds,
+            "recording_has_audio": ls.recording_has_audio,
+            "recording_is_partial": bool(getattr(ls, "recording_is_partial", False)),
+        }
+
+    if ls.recording_has_audio is None:
+        path = None
+        try:
+            path = await download_recording_to_temp(str(ls.id))
+            summary = await _probe_recording_path(path)
+            ls.recording_has_audio = bool(summary.get("has_audio"))
+            probed_duration = summary.get("duration_seconds")
+            if probed_duration is not None:
+                ls.recording_duration_seconds = max(0, int(round(probed_duration)))
+        except Exception as exc:
+            logger.warning("Session %s: recording probe failed: %s", ls.id, exc)
+        finally:
+            if path:
+                await cleanup_temp_file(path)
+
+    ls.recording_status = "partial" if partial else "idle"
+    ls.recording_is_partial = bool(partial)
+    ls.recording_upload_id = None
+    ls.updated_at = datetime.utcnow()
+    await ls.save()
+    return {
+        "recording_file_id": ls.recording_file_id,
+        "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_audio": ls.recording_has_audio,
+        "recording_is_partial": ls.recording_is_partial,
+    }
+
+
+async def finalize_recording(
+    live_session_id: str,
+    *,
+    upload_id: Optional[str] = None,
+    partial: bool = False,
+    client_duration_seconds: Optional[int] = None,
+    bucket: Optional[AsyncIOMotorGridFSBucket] = None,
+) -> dict:
+    """Concatenate uploaded chunks into the final GridFS recording and probe it.
+
+    Safe to call more than once: if no chunks remain but a final recording already
+    exists, the existing file is simply probed (unless it was already probed).
+    """
+    if bucket is None:
+        bucket = get_gridfs_bucket()
+
+    ls = await LiveSession.get(live_session_id)
+    if not ls:
+        raise SessionNotFoundError(f"LiveSession not found: {live_session_id}")
+
+    if client_duration_seconds is not None and client_duration_seconds > 0:
+        ls.recording_duration_seconds = int(client_duration_seconds)
+
+    upload_id = upload_id or getattr(ls, "recording_upload_id", None)
+    docs: list[dict] = []
+    find = getattr(bucket, "find", None)
+    if upload_id and callable(find):
+        cursor = find({
+            "metadata.kind": "recording_chunk",
+            "metadata.session_id": str(ls.id),
+            "metadata.upload_id": upload_id,
+        })
+        result = cursor.to_list(length=None) if hasattr(cursor, "to_list") else cursor
+        if inspect.isawaitable(result):
+            result = await result
+        docs = [doc for doc in (result or []) if isinstance(doc, dict)]
+
+    if not docs:
+        return await _finalize_existing_recording(ls, partial=partial)
+
+    unique_chunks: dict[int, dict] = {}
+    for doc in docs:
+        meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+        try:
+            index = int(meta.get("chunk_index"))
+        except (TypeError, ValueError):
+            continue
+        previous = unique_chunks.get(index)
+        if previous is None or (doc.get("uploadDate") and previous.get("uploadDate") and doc["uploadDate"] > previous["uploadDate"]):
+            unique_chunks[index] = doc
+
+    ordered = [unique_chunks[index] for index in sorted(unique_chunks)]
+    if not ordered:
+        return await _finalize_existing_recording(ls, partial=partial)
+
+    first_meta = ordered[0].get("metadata") if isinstance(ordered[0].get("metadata"), dict) else {}
+    content_type = first_meta.get("contentType") or first_meta.get("content_type") or "audio/webm"
+    ext = _guess_extension(None, content_type)
+    filename = f"recording_{ls.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}{ext}"
+
+    open_upload = getattr(bucket, "open_upload_stream", None)
+    if not callable(open_upload):
+        raise VideoProcessingError("GridFS bucket does not support chunk concatenation.")
+
+    grid_in = await open_upload(
+        filename,
+        metadata={
+            "contentType": content_type,
+            "session_id": str(ls.id),
+            "kind": "recording",
+            "upload_id": upload_id,
+        },
+    )
+    try:
+        for doc in ordered:
+            stream = await bucket.open_download_stream(doc["_id"])
+            try:
+                while True:
+                    data = await stream.read(256 * 1024)
+                    if not data:
+                        break
+                    write_result = grid_in.write(data)
+                    if inspect.isawaitable(write_result):
+                        await write_result
+            finally:
+                close = getattr(stream, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+        close_in = getattr(grid_in, "close", None)
+        if callable(close_in):
+            close_result = close_in()
+            if inspect.isawaitable(close_result):
+                await close_result
+    except Exception:
+        abort = getattr(grid_in, "abort", None)
+        if callable(abort):
+            try:
+                abort_result = abort()
+                if inspect.isawaitable(abort_result):
+                    await abort_result
+            except Exception:
+                pass
+        raise
+
+    ls.recording_file_id = str(getattr(grid_in, "_id", None) or getattr(grid_in, "id", ""))
+    if not ls.recording_file_id:
+        raise VideoProcessingError("Could not determine finalized recording file id.")
+    await ls.save()
+
+    path = None
+    try:
+        path = await download_recording_to_temp(str(ls.id), bucket=bucket)
+        summary = await _probe_recording_path(path)
+        ls.recording_has_audio = bool(summary.get("has_audio"))
+        probed_duration = summary.get("duration_seconds")
+        if probed_duration is not None:
+            ls.recording_duration_seconds = max(0, int(round(probed_duration)))
+    except Exception as exc:
+        logger.warning("Session %s: finalized recording probe failed: %s", ls.id, exc)
+    finally:
+        if path:
+            await cleanup_temp_file(path)
+
+    ls.recording_status = "partial" if partial else "idle"
+    ls.recording_is_partial = bool(partial)
+    ls.recording_upload_id = None
+    ls.updated_at = datetime.utcnow()
+    await ls.save()
+
+    delete = getattr(bucket, "delete", None)
+    if callable(delete):
+        for doc in docs:
+            try:
+                delete_result = delete(doc["_id"])
+                if inspect.isawaitable(delete_result):
+                    await delete_result
+            except Exception:
+                logger.debug("Failed to delete recording chunk %s", doc.get("_id"))
+
+    return {
+        "recording_file_id": ls.recording_file_id,
+        "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_audio": ls.recording_has_audio,
+        "recording_is_partial": ls.recording_is_partial,
+    }
+
+
+async def cleanup_recording_chunks(
+    live_session_id: str,
+    upload_id: str,
+    *,
+    bucket: Optional[AsyncIOMotorGridFSBucket] = None,
+) -> None:
+    """Remove orphaned chunk documents after a legacy full-file upload wins."""
+    if bucket is None:
+        bucket = get_gridfs_bucket()
+    find = getattr(bucket, "find", None)
+    delete = getattr(bucket, "delete", None)
+    if not callable(find) or not callable(delete):
+        return
+    cursor = find({
+        "metadata.kind": "recording_chunk",
+        "metadata.session_id": str(live_session_id),
+        "metadata.upload_id": str(upload_id),
+    })
+    result = cursor.to_list(length=None) if hasattr(cursor, "to_list") else cursor
+    if inspect.isawaitable(result):
+        result = await result
+    for doc in result or []:
+        if not isinstance(doc, dict) or "_id" not in doc:
+            continue
+        try:
+            delete_result = delete(doc["_id"])
+            if inspect.isawaitable(delete_result):
+                await delete_result
+        except Exception:
+            logger.debug("Failed to delete recording chunk %s", doc.get("_id"))
+
+
 async def extract_audio_from_video(video_path: str) -> str:
     """
     Convert the temporary recorded .webm video into a Whisper-compatible audio file.
@@ -270,6 +583,7 @@ async def extract_audio_from_video(video_path: str) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,
+            timeout=max(1, int(getattr(settings, "ffmpeg_timeout_seconds", 120) or 120)),
         )
 
         if process.returncode != 0:

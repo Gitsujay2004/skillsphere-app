@@ -145,7 +145,7 @@ export default function Discover() {
         {!recsLoading && recsError && (
           <Card className="p-6 text-center">
             <p className="text-sm text-stone-500 dark:text-stone-400 mb-3">{recsError}</p>
-            <Button variant="primary" size="sm" onClick={fetchRecs} disabled={!hasSkills}>Try Again</Button>
+            <Button variant="primary" size="sm" onClick={() => fetchRecs(false)} disabled={!hasSkills}>Try Again</Button>
           </Card>
         )}
 
@@ -164,7 +164,7 @@ export default function Discover() {
                   title="Discover your best matches"
                   description="Click below to get AI-powered match recommendations based on your skills and interests."
                 />
-                <Button variant="primary" size="sm" onClick={fetchRecs} className="mt-3" disabled={recsLoading}>
+                <Button variant="primary" size="sm" onClick={() => fetchRecs(false)} className="mt-3" disabled={recsLoading}>
                   {recsLoading ? <Loader2 size={14} className="animate-spin mr-1.5" /> : null}
                   {recsLoading ? "Finding matches..." : "Get AI Recommendations"}
                 </Button>

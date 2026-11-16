@@ -29,6 +29,7 @@ import SessionNotes from "./pages/SessionNotes.jsx";
 import LiveSessions from "./pages/LiveSessions.jsx";
 import ErrorBoundary from "./components/ErrorBoundary.jsx";
 import OAuthCallback from "./components/OAuthCallback.jsx";
+import ToastHost from "./components/ToastHost.jsx";
 
 function ThemeManager() {
   const { user } = useAuth();
@@ -61,6 +62,7 @@ export default function App() {
   return (
     <AuthProvider>
       <ThemeManager />
+      <ToastHost />
       <Routes>
         {/* Public routes: top navbar (auth pages use their own split-screen shell) */}
         <Route path="/" element={<div className="min-h-screen bg-surface-50 dark:bg-stone-900 dark:text-stone-100"><Navbar /><Home /></div>} />

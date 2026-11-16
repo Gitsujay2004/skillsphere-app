@@ -18,15 +18,41 @@ class Settings(BaseSettings):
     gemini_model: str = ""
 
     # Local Whisper transcription model (openai-whisper). One of:
-    # tiny, base, small, medium, large. `base` balances speed and accuracy.
-    whisper_model: str = "base"
+    # tiny, base, small, medium, large. `small` balances speed and accuracy.
+    whisper_model: str = "small"
+
+    # ── Automatic background notes pipeline (Phase 3) ──────────────────
+    # auto -> Gemini (if GEMINI_API_KEY is valid) -> Ollama -> deterministic.
+    notes_llm_provider: str = "auto"
+    notes_job_timeout_seconds: int = 900
+    notes_stuck_minutes: int = 30
+    notes_stale_live_minutes: int = 180
+    notes_max_timeline_items: int = 800
+    notes_max_transcript_chars: int = 40000
+    notes_max_ocr_items: int = 120
+    notes_max_chat_items: int = 300
+    notes_map_chunk_chars: int = 6000
+    notes_ocr_min_confidence: float = 0.35
+    notes_whisper_no_speech_threshold: float = 0.6
+    notes_whisper_chunk_seconds: int = 600
 
     # ── Local "Generate Notes" pipeline (no API keys) ──────────────────
     # Ollama runs the map-reduce summarization. Switch to a stronger model
     # (e.g. llama3.2:3b) for better quality without touching code.
     ollama_base_url: str = "http://localhost:11434"
-    ollama_notes_model: str = "llama3.2:1b"
+    ollama_notes_model: str = "llama3.2:3b"
     ollama_timeout_seconds: int = 240
+    ollama_num_ctx: int = 4096
+    ollama_num_predict: int = 512
+    ollama_num_thread: int = 0
+    ollama_keep_alive: str = "30m"
+
+    # Whisper transcription backend: openai | faster (default faster if installed else openai)
+    whisper_backend: str = "faster"
+    whisper_compute_type: str = "int8"
+    whisper_beam_size: int = 1
+    whisper_vad_filter: bool = True
+    whisper_condition_on_previous_text: bool = False
 
     # OCR engine for screen-share / whiteboard snapshots:
     #   auto        -> try easyocr, then pytesseract (whichever is installed)
@@ -34,6 +60,8 @@ class Settings(BaseSettings):
     #   pytesseract -> force pytesseract (needs the Tesseract binary on PATH)
     ocr_engine: str = "auto"
     ocr_languages: str = "en"
+    notes_max_ocr_frames: int = 120
+    notes_ocr_max_px: int = 1280
 
     # OAuth (Google / Facebook) — fill in from the developer consoles.
     # Leave empty to keep the social-login buttons disabled (graceful error).
@@ -83,6 +111,17 @@ class Settings(BaseSettings):
                 .replace("\n", "")
             )
         return value
+
+    # Grace period before a classroom whose teacher dropped is auto-ended.
+    teacher_disconnect_grace_seconds: int = 60
+
+    # Live classroom capture pipeline (Phase 2).
+    snapshot_interval_seconds: int = 15
+    max_snapshots_per_session: int = 400
+    max_snapshot_file_bytes: int = 5 * 1024 * 1024
+    recording_chunk_max_bytes: int = 8 * 1024 * 1024
+    ffmpeg_timeout_seconds: int = 120
+    ffprobe_timeout_seconds: int = 20
 
     port: int = 8000
 

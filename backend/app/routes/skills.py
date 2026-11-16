@@ -21,7 +21,10 @@ from app.services.skill_progress import (
     list_progress_dicts,
     _progress_dict,
 )
-from app.services.matching import invalidate_matches_cache
+from app.services.matching import (
+    invalidate_matches_cache,
+    invalidate_matches_for_candidate,
+)
 from app.services.progress import invalidate_recommendations_cache
 
 router = APIRouter()
@@ -266,6 +269,7 @@ async def add_teaching_skill(
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     return _serialize_skill(skill)
 
@@ -294,6 +298,8 @@ async def update_teaching_skill(
     if demo_video and demo_video.filename:
         _delete_file(skill.demo_video_url)
         skill.demo_video_url = await _save_upload(demo_video, VIDEO_DIR, ALLOWED_VIDEO, MAX_VIDEO)
+        # A new video must be re-analysed; never keep the previous video's score.
+        skill.video_quality_score = None
 
     # Remove selected certificates by index
     if remove_certificates:
@@ -326,6 +332,7 @@ async def update_teaching_skill(
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     return _serialize_skill(skill)
 
@@ -354,6 +361,7 @@ async def remove_teaching_skill(skill_name: str, user: User = Depends(get_curren
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     return {"message": f"Skill '{skill_name}' removed"}
 
@@ -375,6 +383,7 @@ async def add_learning_skill(
     invalidate_matches_cache(user)
     invalidate_recommendations_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     await ensure_progress(user.id, name)
 
@@ -399,6 +408,7 @@ async def remove_learning_skill(
     invalidate_matches_cache(user)
     invalidate_recommendations_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     await remove_progress(user.id, skill_name)
 
@@ -472,6 +482,7 @@ async def cancel_learning_skill(
     invalidate_matches_cache(user)
     invalidate_recommendations_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     # Remove only the in-progress progress entry (acquired skills stay acquired)
     progress = await find_progress(user.id, skill_name)
@@ -520,6 +531,7 @@ async def acquire_learning_skill(skill_name: str, user: User = Depends(get_curre
     invalidate_matches_cache(user)
     invalidate_recommendations_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     return {
         "skills_learning": user.skills_learning,

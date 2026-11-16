@@ -1,0 +1,15 @@
+(node:25356) [MODULE_TYPELESS_PACKAGE_JSON] Warning: Module type of file:///D:/Desktop/skillsphere-app/frontend/src/lib/toast.js is not specified and it doesn't parse as CommonJS.
+Reparsing as ES module because module syntax was detected. This incurs a performance overhead.
+To eliminate this warning, add "type": "module" to \\?\D:\Desktop\skillsphere-app\frontend\package.json.
+(Use `node --trace-warnings ...` to show where the warning was created)
+✔ toast subscribe receives queued then live messages (1.6871ms)
+✔ toast unsubscribe stops delivery (0.3283ms)
+✔ showError stringifies Error (0.4747ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 156.5979

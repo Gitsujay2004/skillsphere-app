@@ -147,8 +147,11 @@ def test_classroom_manager_screen_share_state_and_safe_reconnect_leave():
     run(_case())
 
 
-def test_snapshots_recording_streaming_and_rich_pdf_download():
+def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
     async def _case():
+        monkeypatch.setattr(
+            live_sessions_route.local_notes, "schedule_notes_job", lambda _sid: None
+        )
         fake_gridfs = _FakeGridFSBucket()
         orig_bucket_fn = live_sessions_route.get_gridfs_bucket
         live_sessions_route.get_gridfs_bucket = lambda: fake_gridfs
@@ -167,7 +170,7 @@ def test_snapshots_recording_streaming_and_rich_pdf_download():
             scheduled_time=now - timedelta(minutes=30),
             ended_at=now - timedelta(minutes=5),
             duration_minutes=45,
-            status="completed",
+            status="live",
             room_id=f"room_{uuid.uuid4().hex[:8]}",
             attendance=[
                 {"user_id": str(teacher.id), "join_time": now - timedelta(minutes=30), "leave_time": now - timedelta(minutes=5), "duration_seconds": 1500},
@@ -296,18 +299,14 @@ def test_snapshots_recording_streaming_and_rich_pdf_download():
                 )
                 assert teacher_rec.status_code == 200
 
-                # Learner PDF omits restricted recording reference while keeping notes & snapshots
+                # Notes PDF is not available until the async job finishes
                 learner_pdf_resp = await client.get(
                     f"/api/live-sessions/{ls.id}/notes/pdf",
                     headers={"Authorization": f"Bearer {learner_token}"},
                 )
-                assert learner_pdf_resp.status_code == 200
-                learner_pdf_text, learner_img_count = _extract_pdf_text_and_images(learner_pdf_resp.content)
-                assert learner_img_count == 2
-                assert "Playback permission has not been granted to the learner" in learner_pdf_text
-                assert f"/api/live-sessions/{ls.id}/recording" not in learner_pdf_text
+                assert learner_pdf_resp.status_code == 409
 
-                # Re-grant permission and generate notes + download full teacher PDF
+                # Re-grant permission and queue notes generation
                 await client.put(
                     f"/api/live-sessions/{ls.id}/recording/access",
                     headers={"Authorization": f"Bearer {teacher_token}"},
@@ -318,11 +317,68 @@ def test_snapshots_recording_streaming_and_rich_pdf_download():
                     f"/api/live-sessions/{ls.id}/notes/generate",
                     headers={"Authorization": f"Bearer {teacher_token}"},
                 )
-                assert gen_resp.status_code == 200
-                gen_notes = gen_resp.json()["notes"]
-                assert gen_notes["title"] == "Mastering Asyncio Event Loops"
-                assert gen_notes["screen_sharing"]["snapshot_count"] == 2
-                assert gen_notes["recording_info"]["available"] is True
+                assert gen_resp.status_code == 202
+                gen_data = gen_resp.json()
+                assert gen_data["status"] == "queued"
+                assert gen_data["queued_now"] is True
+
+                status_resp = await client.get(
+                    f"/api/live-sessions/{ls.id}/notes/status",
+                    headers={"Authorization": f"Bearer {teacher_token}"},
+                )
+                assert status_resp.status_code == 200
+                assert status_resp.json()["status"] == "queued"
+
+                # While queued/processing, downloads must not generate a PDF on demand
+                queued_pdf_resp = await client.get(
+                    f"/api/live-sessions/{ls.id}/notes/pdf",
+                    headers={"Authorization": f"Bearer {learner_token}"},
+                )
+                assert queued_pdf_resp.status_code == 409
+
+                # Simulate the notes job completing and storing its PDF in GridFS
+                import asyncio
+
+                from app.services.local_notes import select_gallery_images
+                from app.services.notes_pdf import notes_pdf_filename, render_notes_pdf
+                from app.services.session_notes import basic_session_notes, enrich_session_notes
+
+                notes = await basic_session_notes(ls, 0)
+                notes.update(
+                    {
+                        "summary": "Compared asyncio.gather with TaskGroup and cancellation semantics.",
+                        "key_concepts": ["Event loops", "Task cancellation"],
+                        "topics": [
+                            {
+                                "title": "TaskGroup",
+                                "timestamp": "00:05:00",
+                                "notes": ["asyncio.gather coerces awaitables"],
+                                "code": ["asyncio.gather(*tasks)"],
+                            }
+                        ],
+                        "formulas_or_code": ["async with asyncio.TaskGroup() as tg:"],
+                        "hints": [{"question": "Why TaskGroup?", "hint": "Structured concurrency", "difficulty": "medium"}],
+                        "common_mistakes": ["Forgetting to await a task"],
+                        "revision_questions": [{"question": "How do cancellations propagate?", "hint": "ExceptionGroup"}],
+                        "next_steps": ["Practice cancellation handling"],
+                        "sources": {"snapshots": 2, "transcript": True},
+                        "warnings": [],
+                    }
+                )
+                ls = await LiveSession.get(ls.id)
+                notes = await enrich_session_notes(ls, notes, 0, viewer_is_teacher=False)
+                snapshot_images = await live_sessions_route._load_session_snapshot_images(ls, 0)
+                gallery = select_gallery_images(snapshot_images, [])
+                pdf_bytes = await asyncio.to_thread(render_notes_pdf, notes, ls.skill, gallery)
+                file_id = await fake_gridfs.upload_from_stream(
+                    notes_pdf_filename(ls.skill, ls.ended_at),
+                    pdf_bytes,
+                    metadata={"contentType": "application/pdf", "session_id": str(ls.id)},
+                )
+                ls.notes_status = "done"
+                ls.notes_pdf_gridfs_id = str(file_id)
+                ls.notes_json = notes
+                await ls.save()
 
                 pdf_resp = await client.get(
                     f"/api/live-sessions/{ls.id}/notes/pdf",
@@ -330,7 +386,9 @@ def test_snapshots_recording_streaming_and_rich_pdf_download():
                 )
                 assert pdf_resp.status_code == 200
                 assert pdf_resp.headers["content-type"] == "application/pdf"
-                assert "SkillSphere_Python_Asyncio_Session_Notes.pdf" in pdf_resp.headers.get("content-disposition", "")
+                disposition = pdf_resp.headers.get("content-disposition", "")
+                assert "SkillSphere-Notes-Python-Asyncio-" in disposition
+                assert "filename*=UTF-8''" in disposition
                 assert pdf_resp.content.startswith(b"%PDF-")
 
                 pdf_text, img_count = _extract_pdf_text_and_images(pdf_resp.content)
@@ -338,7 +396,6 @@ def test_snapshots_recording_streaming_and_rich_pdf_download():
                 assert "Mastering Asyncio Event Loops" in pdf_text
                 assert "Ada Lovelace" in pdf_text
                 assert "Alan Turing" in pdf_text
-                assert "45 minutes" in pdf_text
                 assert "Event Loop Diagram" in pdf_text
                 assert "TaskGroup Code Demo" in pdf_text
                 assert "asyncio.gather" in pdf_text

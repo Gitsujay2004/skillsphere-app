@@ -1,14 +1,14 @@
-import { useState, useEffect, useRef } from "react";
+import { useCallback, useState, useEffect, useRef } from "react";
 import { useParams, Link } from "react-router-dom";
 import { api } from "../lib/api.js";
 import { formatDateTime } from "../lib/dateUtils.js";
-import { triggerDownload } from "../lib/downloadFilename.mjs";
-import { resolveSessionNotesPdfFilename, formatRecordingDuration } from "../lib/liveClassroomUtils.mjs";
+import { formatRecordingDuration } from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
+import { useNotesDownload } from "../hooks/useNotesDownload.js";
 import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
-import { BookOpen, Camera, Download, Lock, RefreshCw, Video, X } from "lucide-react";
+import { BookOpen, Camera, Download, Lock, Video, X } from "lucide-react";
 
 function formatDuration(seconds) {
   if (!seconds || seconds < 0) return "0m";
@@ -30,6 +30,54 @@ function engagementLabel(score) {
   if (score >= 40) return "Moderate";
   if (score > 0) return "Low";
   return "N/A";
+}
+
+function HintList({ items, numbered = false }) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  return (
+    <div className="space-y-3">
+      {items.map((item, index) => {
+        const question = item?.question || item?.title || item;
+        const hint = typeof item === "object" ? item?.hint : "";
+        const difficulty = typeof item === "object" ? item?.difficulty : "";
+        if (!question) return null;
+        return (
+          <div key={`${question}-${index}`} className="rounded-xl bg-stone-50 dark:bg-stone-800/60 p-3 space-y-2">
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-sm font-medium text-stone-800 dark:text-stone-200">
+                {numbered ? `${index + 1}. ` : ""}
+                {question}
+              </p>
+              {difficulty && (
+                <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300">
+                  {difficulty}
+                </span>
+              )}
+            </div>
+            {hint && (
+              <details className="text-xs text-stone-600 dark:text-stone-300">
+                <summary className="cursor-pointer font-medium text-brand-600 dark:text-brand-400 select-none">
+                  Show hint
+                </summary>
+                <p className="mt-2 leading-relaxed">{hint}</p>
+              </details>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function NotesBulletList({ items }) {
+  if (!Array.isArray(items) || items.length === 0) return null;
+  return (
+    <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
+      {items.map((item, index) => (
+        <li key={index} className="leading-relaxed">{item}</li>
+      ))}
+    </ul>
+  );
 }
 
 function AttendanceEngagementCard({ session }) {
@@ -93,9 +141,6 @@ export default function SessionNotes() {
   const [session, setSession] = useState(null);
   const [notes, setNotes] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [generating, setGenerating] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [downloadError, setDownloadError] = useState(null);
   const [error, setError] = useState(null);
 
   const [snapshotUrls, setSnapshotUrls] = useState({});
@@ -106,6 +151,41 @@ export default function SessionNotes() {
   const [updatingAccess, setUpdatingAccess] = useState(false);
 
   const objectUrlsRef = useRef([]);
+  const {
+    statusData,
+    buttonState,
+    downloading,
+    retrying,
+    errorMessage: notesErrorMessage,
+    download,
+    retry,
+  } = useNotesDownload(liveSessionId, {
+    enabled: Boolean(session),
+    skill: session?.skill || "",
+  });
+
+  const loadNotes = useCallback(async () => {
+    try {
+      const notesData = await api.getSessionNotes(liveSessionId);
+      setNotes(notesData.notes);
+      setError(null);
+    } catch (err) {
+      if (err?.status === 409 || err?.status === 404) {
+        setNotes(null);
+      } else {
+        setError(err?.message || "Could not load session notes.");
+      }
+    }
+  }, [liveSessionId]);
+
+  useEffect(() => {
+    if (!session) return;
+    if (statusData?.status === "done") {
+      loadNotes();
+    } else {
+      setNotes(null);
+    }
+  }, [loadNotes, session, statusData?.status]);
 
   useEffect(() => {
     loadSession();
@@ -162,12 +242,6 @@ export default function SessionNotes() {
       const sessData = await api.getLiveSession(liveSessionId);
       setSession(sessData);
       setTitle(`${sessData.title || sessData.skill} — Session Notes`);
-      try {
-        const notesData = await api.getSessionNotes(liveSessionId);
-        setNotes(notesData.notes);
-      } catch {
-        setNotes(null);
-      }
       loadSnapshotsAndRecording(sessData);
     } catch {
       setSession(null);
@@ -176,31 +250,8 @@ export default function SessionNotes() {
     }
   }
 
-  async function handleGenerate(force = false) {
-    setGenerating(true);
-    setError(null);
-    setDownloadError(null);
-    try {
-      const res = await api.generateSessionNotes(liveSessionId, force);
-      setNotes(res.notes);
-    } catch (err) {
-      setError(err.message || "Failed to generate notes");
-    } finally {
-      setGenerating(false);
-    }
-  }
-
-  async function handleDownloadPdf() {
-    setDownloading(true);
-    setDownloadError(null);
-    try {
-      const { blob, filename } = await api.downloadSessionNotesPdf(liveSessionId);
-      triggerDownload(blob, resolveSessionNotesPdfFilename(session?.skill, filename));
-    } catch (err) {
-      setDownloadError(err.message || "Failed to download PDF");
-    } finally {
-      setDownloading(false);
-    }
+  async function handleRetryNotes() {
+    await retry();
   }
 
   async function handleToggleRecordingAccess() {
@@ -213,7 +264,7 @@ export default function SessionNotes() {
       );
       setSession(updated);
     } catch (err) {
-      setDownloadError(err.message || "Could not update recording sharing setting.");
+      setError(err.message || "Could not update recording sharing setting.");
     } finally {
       setUpdatingAccess(false);
     }
@@ -284,25 +335,28 @@ export default function SessionNotes() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {notes && (
+            <button
+              type="button"
+              onClick={download}
+              disabled={buttonState.disabled}
+              aria-disabled={buttonState.disabled}
+              title={buttonState.message || buttonState.label}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-brand-600 hover:bg-brand-700 px-3.5 py-1.5 rounded-lg disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
+            >
+              {buttonState.showSpinner ? <Spinner size="sm" /> : <Download size={14} />}
+              {buttonState.label}
+            </button>
+            {buttonState.showRetry && (
               <button
-                onClick={() => handleGenerate(true)}
-                disabled={generating}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-600 dark:text-stone-300 hover:text-stone-900 dark:hover:text-white px-3 py-1.5 rounded-lg border border-stone-200 dark:border-stone-700 disabled:opacity-50"
+                type="button"
+                onClick={handleRetryNotes}
+                disabled={retrying}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-900/20 px-3 py-1.5 rounded-lg disabled:opacity-60"
               >
-                <RefreshCw size={13} className={generating ? "animate-spin" : ""} />
-                Refresh Notes
+                {retrying ? <Spinner size="sm" /> : null}
+                Retry
               </button>
             )}
-            <button
-              onClick={handleDownloadPdf}
-              disabled={downloading || generating}
-              title={generating ? "Notes are still being generated" : "Download the session notes PDF"}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-white bg-brand-600 hover:bg-brand-700 px-3.5 py-1.5 rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-            >
-              <Download size={14} />
-              {downloading ? "Downloading..." : "Download PDF"}
-            </button>
             <Link
               to={`/classroom/${liveSessionId}`}
               className="text-xs text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 font-medium px-2"
@@ -312,11 +366,17 @@ export default function SessionNotes() {
           </div>
         </div>
 
-        {downloadError && (
-          <p className="text-xs text-rose-600 dark:text-rose-400">
-            {downloadError}
-          </p>
-        )}
+        <div aria-live="polite" className="space-y-1">
+          {buttonState.message && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">{buttonState.message}</p>
+          )}
+          {notesErrorMessage && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">{notesErrorMessage}</p>
+          )}
+          {error && !notesErrorMessage && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
+          )}
+        </div>
 
         {/* Attendance & Engagement */}
         <AttendanceEngagementCard session={session} />
@@ -385,40 +445,31 @@ export default function SessionNotes() {
           </Card>
         )}
 
-        {/* No notes yet → generate */}
-        {!notes && !generating && (
+        {!notes && buttonState.state !== "failed" && (
           <Card className="p-8 text-center">
             <div className="mb-4 flex justify-center">
-              <BookOpen size={40} className="text-stone-300 dark:text-stone-600" />
+              {buttonState.state === "preparing" ? (
+                <Spinner size="lg" />
+              ) : (
+                <BookOpen size={40} className="text-stone-300 dark:text-stone-600" />
+              )}
             </div>
-            <h3 className="card-title mb-1">No generated summary yet</h3>
-            <p className="text-xs text-stone-500 dark:text-stone-400 mb-4 max-w-sm mx-auto">
-              Generate structured session notes — or click Download PDF anytime to export the full report.
-            </p>
-            <Button variant="primary" onClick={() => handleGenerate(false)}>
-              Generate Notes
-            </Button>
-          </Card>
-        )}
-
-        {/* Generating state */}
-        {generating && (
-          <Card className="p-8 text-center">
-            <Spinner size="lg" className="mx-auto mb-4" />
-            <h3 className="card-title mb-1">Generating Notes</h3>
-            <p className="text-xs text-stone-500 dark:text-stone-400">
-              Transcribing audio, reading shared screens &amp; whiteboard, and summarizing —
-              this can take 1-3 minutes. Please keep this tab open.
+            <h3 className="card-title mb-1">
+              {buttonState.state === "preparing" ? "Preparing your notes" : "Notes are not available yet"}
+            </h3>
+            <p className="text-xs text-stone-500 dark:text-stone-400 max-w-sm mx-auto">
+              {buttonState.state === "preparing"
+                ? "The class audio, screen, whiteboard and chat are being turned into study notes. This can take a few minutes."
+                : "Session notes will appear here automatically after the class is processed."}
             </p>
           </Card>
         )}
 
-        {/* Error */}
-        {error && (
+        {buttonState.state === "failed" && (
           <Card className="p-5 border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-900/20">
-            <p className="text-sm text-rose-700 dark:text-rose-400">{error}</p>
-            <Button variant="danger" size="sm" className="mt-3" onClick={() => handleGenerate(false)}>
-              Retry
+            <p className="text-sm text-rose-700 dark:text-rose-400">{buttonState.message}</p>
+            <Button variant="danger" size="sm" className="mt-3" onClick={handleRetryNotes} disabled={retrying}>
+              {retrying ? "Retrying..." : "Retry Notes"}
             </Button>
           </Card>
         )}
@@ -451,44 +502,92 @@ export default function SessionNotes() {
           </dl>
         </Card>
 
-        {/* Notes & Structured Sections */}
         {notes && (
           <>
-            {(notes.session_agenda || notes.topic_summary || notes.description) && (
+            {(notes.summary || notes.topic_summary || notes.description || notes.session_agenda) && (
               <Card className="p-5 space-y-3">
-                <h2 className="text-label">Topic Summary</h2>
+                <h2 className="text-label">Summary</h2>
                 {notes.session_agenda && (
                   <p className="text-xs text-stone-500 dark:text-stone-400 bg-stone-50 dark:bg-stone-800/60 rounded-xl p-3">
                     <span className="font-semibold">Session Plan:</span> {notes.session_agenda}
                   </p>
                 )}
-                {(notes.topic_summary || notes.description) && (
+                {(notes.summary || notes.topic_summary || notes.description) && (
                   <p className="text-sm text-stone-700 dark:text-stone-300 leading-relaxed whitespace-pre-line">
-                    {notes.topic_summary || notes.description}
+                    {notes.summary || notes.topic_summary || notes.description}
                   </p>
                 )}
               </Card>
             )}
 
-            {(notes.key_concepts?.length > 0 || notes.important_points?.length > 0) && (
+            {notes.key_concepts?.length > 0 && (
               <Card className="p-5 space-y-3">
-                <h2 className="text-label">Key Concepts Explained</h2>
-                <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
-                  {(notes.key_concepts?.length > 0 ? notes.key_concepts : notes.important_points).map((pt, idx) => (
-                    <li key={idx}>{pt}</li>
-                  ))}
-                </ul>
+                <h2 className="text-label">Key Concepts</h2>
+                <NotesBulletList items={notes.key_concepts} />
+              </Card>
+            )}
+
+            {notes.topics?.length > 0 && (
+              <Card className="p-5 space-y-4">
+                <h2 className="text-label">Topic-wise Notes</h2>
+                {notes.topics.map((topic, index) => (
+                  <div key={`${topic.title}-${index}`} className="space-y-2">
+                    <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200">
+                      {topic.title || `Topic ${index + 1}`}
+                      {topic.timestamp ? <span className="ml-2 text-xs font-normal text-stone-400">{topic.timestamp}</span> : null}
+                    </h3>
+                    <NotesBulletList items={topic.notes} />
+                    {topic.code?.length > 0 && (
+                      <pre className="overflow-x-auto rounded-xl bg-stone-900 text-stone-100 p-3 text-xs leading-relaxed">
+                        {topic.code.join("\n")}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </Card>
+            )}
+
+            {notes.formulas_or_code?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Code &amp; Formulas</h2>
+                <pre className="overflow-x-auto rounded-xl bg-stone-900 text-stone-100 p-3 text-xs leading-relaxed whitespace-pre-wrap">
+                  {notes.formulas_or_code.join("\n")}
+                </pre>
+              </Card>
+            )}
+
+            {notes.hints?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Hints</h2>
+                <HintList items={notes.hints} />
+              </Card>
+            )}
+
+            {notes.common_mistakes?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Common Mistakes</h2>
+                <NotesBulletList items={notes.common_mistakes} />
+              </Card>
+            )}
+
+            {notes.revision_questions?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Revision Questions</h2>
+                <HintList items={notes.revision_questions} numbered />
+              </Card>
+            )}
+
+            {notes.next_steps?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Next Steps</h2>
+                <NotesBulletList items={notes.next_steps} />
               </Card>
             )}
 
             {notes.screen_share_content?.length > 0 && (
               <Card className="p-5 space-y-3">
                 <h2 className="text-label">Screen-Sharing Content</h2>
-                <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
-                  {notes.screen_share_content.map((pt, idx) => (
-                    <li key={idx}>{pt}</li>
-                  ))}
-                </ul>
+                <NotesBulletList items={notes.screen_share_content} />
               </Card>
             )}
 
@@ -504,33 +603,14 @@ export default function SessionNotes() {
             {notes.questions_asked?.length > 0 && (
               <Card className="p-5 space-y-3">
                 <h2 className="text-label">Questions Asked by the Learner</h2>
-                <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
-                  {notes.questions_asked.map((q, idx) => (
-                    <li key={idx}>{q}</li>
-                  ))}
-                </ul>
+                <NotesBulletList items={notes.questions_asked} />
               </Card>
             )}
 
-            {notes.practice_task?.length > 0 && (
-              <Card className="p-5 space-y-3">
-                <h2 className="text-label">Practice Task / Next Steps</h2>
-                <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
-                  {notes.practice_task.map((task, idx) => (
-                    <li key={idx}>{task}</li>
-                  ))}
-                </ul>
-              </Card>
-            )}
-
-            {notes.revision_points?.length > 0 && (
-              <Card className="p-5 space-y-3">
-                <h2 className="text-label">Short Revision Points</h2>
-                <ul className="space-y-2 list-disc list-inside text-sm text-stone-700 dark:text-stone-300">
-                  {notes.revision_points.map((pt, idx) => (
-                    <li key={idx}>{pt}</li>
-                  ))}
-                </ul>
+            {notes.warnings?.length > 0 && (
+              <Card className="p-5 space-y-3 border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20">
+                <h2 className="text-label text-amber-700 dark:text-amber-300">Notes Warnings</h2>
+                <NotesBulletList items={notes.warnings} />
               </Card>
             )}
           </>
@@ -584,7 +664,7 @@ export default function SessionNotes() {
                         {snap.label || `Snapshot #${idx + 1}`}
                       </p>
                       <p className="text-[10px] text-stone-400 dark:text-stone-500 mt-0.5">
-                        {snap.source === "manual" ? "Manual capture" : "Auto capture"}
+                        {(snap.capture_source || snap.source) === "manual" ? "Manual capture" : "Auto capture"}
                       </p>
                     </div>
                   </button>

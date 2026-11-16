@@ -230,6 +230,10 @@ export const api = {
   // Recording & Snapshots (GridFS, participant-authorized)
   uploadRecording: (liveSessionId, formData, options) =>
     uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/upload`, formData, options),
+  uploadRecordingChunk: (liveSessionId, formData, options) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/chunk`, formData, options),
+  finalizeRecording: (liveSessionId, formData, options) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/finalize`, formData, options),
   updateRecordingAccess: (liveSessionId, sharedWithStudent) =>
     request("PUT", `/live-sessions/${liveSessionId}/recording/access`, {
       shared_with_student: Boolean(sharedWithStudent),
@@ -275,6 +279,8 @@ export const api = {
       "GET",
       `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`
     ),
+  getSessionNotesStatus: (liveSessionId) =>
+    request("GET", `/live-sessions/${liveSessionId}/notes/status`),
   notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
   downloadSessionNotesPdf: async (liveSessionId) => {
     const res = await fetch(
@@ -284,10 +290,9 @@ export const api = {
     return parsePdfResponse(res);
   },
 
-  // Video Notes — generate a PDF from a recorded live session (Stage 6 pipeline)
+  // Video Notes — compatibility alias for the stored session-notes PDF
   downloadVideoNotesPdf: async (liveSessionId) => {
     const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/video-notes/pdf`, {
-      method: "POST",
       headers: { ...authHeaders() },
     });
     return parsePdfResponse(res);

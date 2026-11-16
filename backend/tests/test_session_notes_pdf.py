@@ -58,6 +58,11 @@ class _FakeGridFSBucket:
         raw, meta = self.files[file_id]
         return _FakeGridOut(raw, meta)
 
+    async def upload_from_stream(self, filename: str, data: bytes, metadata: dict | None = None):
+        oid = ObjectId()
+        self.files[oid] = (data, metadata or {"filename": filename})
+        return oid
+
 
 def _make_image_bytes(size: tuple[int, int] = (1280, 720), color=(40, 110, 200), fmt="PNG") -> bytes:
     img = Image.new("RGB", size, color=color)
@@ -89,7 +94,8 @@ def test_pdf_normal_python_skill():
     pdf_bytes = generate_notes_pdf(notes, "python")
     with _open_pdf(pdf_bytes) as pdf:
         text = _all_text(pdf)
-        assert "SkillSphere Session Notes" in text
+        assert "SkillSphere" in text
+        assert "Session Notes" in text
         assert "Skill Focus: python" in text
         assert "Ada Lovelace" in text
         assert "Alan Turing" in text
@@ -150,8 +156,8 @@ def test_pdf_special_characters_unicode_and_multiparagraph_multipage():
         assert "Paragraph 1:" in text
         assert "Paragraph 54:" in text
         assert "System Design" in text
-        assert f"Page 1/{len(pdf.pages)}" in text
-        assert f"Page {len(pdf.pages)}/{len(pdf.pages)}" in text
+        assert f"Page 1 of {len(pdf.pages)}" in text
+        assert f"Page {len(pdf.pages)} of {len(pdf.pages)}" in text
 
 
 def test_pdf_multiple_large_snapshots_fit_margins_and_pages():
@@ -204,6 +210,108 @@ def test_pdf_multiple_large_snapshots_fit_margins_and_pages():
         assert "4K Architecture Diagram" in text
         assert "Tall Code Walkthrough Screenshot" in text
         assert "Unit Test Results Terminal" in text
+
+
+def test_pdf_builds_with_tamil_and_english_mixed_text():
+    from app.services.notes_pdf import render_notes_pdf
+
+    notes = {
+        "title": "Python & தமிழ் - Session Notes",
+        "teacher": "செந்தில் குமார் (Senthil Kumar)",
+        "student": "ஆனந்த் (Anand)",
+        "date": "2026-11-16",
+        "summary": "This session covered Python அடிப்படைகள் (fundamentals) and தமிழ் text processing.",
+        "key_concepts": [
+            "Variables and Types: மாறிகள் மற்றும் தரவு வகைகள்",
+            "Functions: செயற்கூறுகள்",
+        ],
+        "topics": [
+            {
+                "title": "தமிழ் சரங்கள் (Tamil Strings)",
+                "timestamp": "02:15",
+                "notes": ["UTF-8 encoding handles தமிழ் எழுத்துக்கள் cleanly"],
+                "code": ["greeting = 'வணக்கம் உலகம்'\nprint(greeting)"],
+            }
+        ],
+        "formulas_or_code": ["len('தமிழ்') == 5"],
+        "hints": [
+            {
+                "question": "How to iterate over Tamil characters? எழுத்துக்களை எவ்வாறு அணுகுவது?",
+                "hint": "Use unicodedata or character lists",
+                "difficulty": "medium",
+            }
+        ],
+        "common_mistakes": ["Assuming 1 Tamil glyph == 1 byte"],
+        "revision_questions": [
+            {
+                "question": "What is Unicode normalization? இயல்பாக்கம் என்றால் என்ன?",
+                "hint": "Refer to unicodedata.normalize",
+            }
+        ],
+        "next_steps": ["Practice string methods: சர முறைகளை பயிற்சி செய்க"],
+        "notes_sources": {"audio": True, "screen": True, "chat": True},
+        "warnings": ["Whiteboard was not used during this session"],
+    }
+    pdf_bytes = render_notes_pdf(notes, "python")
+    assert isinstance(pdf_bytes, bytes)
+    assert len(pdf_bytes) > 0
+    assert pdf_bytes.startswith(b"%PDF-")
+    with _open_pdf(pdf_bytes) as pdf:
+        assert len(pdf.pages) > 0
+        text = _all_text(pdf)
+        assert "தமிழ்" in text
+        assert "அடிப்படை" in text
+        assert "வணக்கம் உலகம்" in text
+
+
+def test_pdf_empty_sections_skipped():
+    from app.services.notes_pdf import render_notes_pdf
+
+    notes = {
+        "title": "Minimal Session Notes",
+        "teacher": "Ada Lovelace",
+        "student": "Alan Turing",
+        "date": "2026-11-16",
+        "summary": "Only summary is present in this session.",
+        "key_concepts": [],
+        "topics": [],
+        "formulas_or_code": [],
+        "hints": [],
+        "common_mistakes": [],
+        "revision_questions": [],
+        "next_steps": [],
+    }
+    pdf_bytes = render_notes_pdf(notes, "python")
+    with _open_pdf(pdf_bytes) as pdf:
+        text = _all_text(pdf)
+        assert "Summary" in text
+        assert "Only summary is present in this session." in text
+        assert "Key Concepts" not in text
+        assert "Topic-wise Notes" not in text
+        assert "Code & Formulas" not in text
+        assert "Hints" not in text
+        assert "Common Mistakes" not in text
+        assert "Revision Questions" not in text
+        assert "Next Steps" not in text
+
+
+def test_pdf_very_long_string_and_code_wraps():
+    from app.services.notes_pdf import render_notes_pdf
+
+    unbroken_word = "A" * 350
+    long_code = "result = process_data(" + ", ".join(f"param_{i}='{unbroken_word[:20]}'" for i in range(15)) + ")"
+    notes = {
+        "title": "Wrap Stress Test",
+        "teacher": "Teacher",
+        "student": "Student",
+        "summary": f"Very long unbroken string: {unbroken_word}",
+        "formulas_or_code": [long_code],
+    }
+    pdf_bytes = render_notes_pdf(notes, "python")
+    with _open_pdf(pdf_bytes) as pdf:
+        assert len(pdf.pages) > 0
+        text = _all_text(pdf)
+        assert "Wrap Stress Test" in text
 
 
 def test_download_notes_pdf_endpoint_ist_offset_and_error_handling():
@@ -271,7 +379,7 @@ def test_download_notes_pdf_endpoint_ist_offset_and_error_handling():
                 )
                 assert resp.status_code == 200
                 assert resp.headers["content-type"] == "application/pdf"
-                assert "SkillSphere_python_Session_Notes.pdf" in resp.headers.get("content-disposition", "")
+                assert "SkillSphere-Notes-python-2026-11-11.pdf" in resp.headers.get("content-disposition", "")
 
                 with _open_pdf(resp.content) as pdf:
                     text = _all_text(pdf)
@@ -283,18 +391,67 @@ def test_download_notes_pdf_endpoint_ist_offset_and_error_handling():
                     assert "Generator State Diagram" in text
                     assert sum(len(p.images) for p in pdf.pages) == 1
 
-                # Verify invalid/empty PDF bytes raise HTTP 500 instead of returning broken 200
-                import app.services.session_notes as session_notes_service
-                orig_gen = session_notes_service.generate_notes_pdf
-                session_notes_service.generate_notes_pdf = lambda *args, **kwargs: b""
+                # Verify streaming of already-stored PDF
+                stored_resp = await client.get(
+                    f"/api/live-sessions/{ls.id}/notes/pdf",
+                    headers={"Authorization": f"Bearer {learner_token}"},
+                )
+                assert stored_resp.status_code == 200
+                assert stored_resp.headers["content-type"] == "application/pdf"
+                assert "SkillSphere-Notes-python-2026-11-11.pdf" in stored_resp.headers.get("content-disposition", "")
+
+                # Verify outsider user receives 403 Forbidden
+                outsider = User(
+                    first_name="Outsider",
+                    last_name="User",
+                    email=f"outsider_{uuid.uuid4().hex[:8]}@skillsphere.test",
+                    password_hash=hash_password("Test@1234"),
+                    email_verified=True,
+                    profile_complete=True,
+                )
+                await outsider.insert()
+                outsider_token = create_access_token(str(outsider.id))
                 try:
+                    out_resp = await client.get(
+                        f"/api/live-sessions/{ls.id}/notes/pdf",
+                        headers={"Authorization": f"Bearer {outsider_token}"},
+                    )
+                    assert out_resp.status_code == 403
+                finally:
+                    await User.get_motor_collection().delete_many({"_id": outsider.id})
+
+                # Verify 409 while processing
+                ls_proc = LiveSession(
+                    teacher_id=teacher.id,
+                    student_id=learner.id,
+                    skill="python",
+                    title="Processing Session",
+                    scheduled_time=datetime(2026, 11, 11, 10, 0, 0),
+                    duration_minutes=30,
+                    status="completed",
+                    notes_status="processing",
+                    notes_stage="summarizing",
+                )
+                await ls_proc.insert()
+                try:
+                    proc_resp = await client.get(
+                        f"/api/live-sessions/{ls_proc.id}/notes/pdf",
+                        headers={"Authorization": f"Bearer {learner_token}"},
+                    )
+                    assert proc_resp.status_code == 409
+                    assert "summarizing" in proc_resp.json()["detail"]
+                finally:
+                    await LiveSession.get_motor_collection().delete_many({"_id": ls_proc.id})
+
+                # Verify an unavailable stored PDF reference returns a clean 500
+                    ls.notes_pdf_gridfs_id = str(ObjectId())
+                    await ls.save()
                     bad_resp = await client.get(
                         f"/api/live-sessions/{ls.id}/notes/pdf",
                         headers={"Authorization": f"Bearer {learner_token}"},
                     )
                     assert bad_resp.status_code == 500
-                finally:
-                    session_notes_service.generate_notes_pdf = orig_gen
+                    assert bad_resp.json()["detail"] == "Stored notes PDF is unavailable"
         finally:
             live_sessions_route.get_gridfs_bucket = orig_bucket_fn
             await LiveSession.get_motor_collection().delete_many({"_id": ls.id})

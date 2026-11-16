@@ -1,20 +1,21 @@
-"""Automated tests: the match API returns MULTIPLE AI recommendations —
-the top 5, sorted by score (highest first), deduplicated by user.
+"""Automated tests: the match API returns MULTIPLE recommendations —
+the top 5, sorted by the DETERMINISTIC formula (highest first),
+deduplicated by user.
 
-Covered scenarios (see the project spec):
+Scoring is now pure Python (rating 40%, experience 30%, demo video 30%).
+Gemini is used for explanation text only, so the fake `_gemini_rank` below
+returns reasons but its legacy `score` field is intentionally ignored.
 
-TEST 1 - 5 valid candidates → 5 recommendations (service + GET /api/match?limit=5)
-TEST 2 - Results are sorted by score, highest → lowest
-TEST 3 - 8 candidates → only the top 5 are returned
-TEST 4 - Only 3 candidates → 3 recommendations (dynamic, no padding)
+Covered scenarios:
+TEST 1 - 5 valid candidates -> 5 recommendations (service + GET /api/match?limit=5)
+TEST 2 - Results are sorted by the formula score, highest -> lowest
+TEST 3 - 8 candidates -> only the top 5 are returned
+TEST 4 - Only 3 candidates -> 3 recommendations (dynamic, no padding)
 TEST 5 - Duplicate user_ids are deduplicated, keeping the highest score
-TEST 6 - No eligible candidates → empty list (Gemini never called)
-TEST 7 - Cached (legacy, unsorted/duplicated) results are normalized on read
-TEST 8 - Gemini ranks fewer than eligible → remaining eligible users are
-         topped up with local weighted scores (5 eligible → always 5)
-
-Gemini ranking is faked per-test (monkeypatched `_gemini_rank`) so scores are
-deterministic; no network access.
+TEST 6 - No eligible candidates -> empty list (Gemini never called)
+TEST 7 - Cached results are normalized (deduped + sorted) on read
+TEST 8 - Every eligible candidate is returned even when the explanation LLM
+         only describes a subset
 
 Run from the backend directory:
 
@@ -32,8 +33,6 @@ from app.services import matching as matching_svc
 
 from .conftest import run
 
-# Unique lowercase skills (the Mongo skill prefilter is case-sensitive on the
-# stored value, and these must never collide with real seed/test data).
 SKILL_FIVE = "zztop5_alpha"
 SKILL_EIGHT = "zztop5_beta"
 SKILL_THREE = "zztop5_gamma"
@@ -50,15 +49,21 @@ async def _purge_leftovers():
     )
 
 
-async def _make_user(tag, skills_teaching=None, skills_learning=None):
+async def _make_user(tag, skills_teaching=None, skills_learning=None,
+                     rating=4.5, experience="Beginner", video_score=None):
     user = User(
         first_name="Top5",
         last_name=tag,
         email=f"top5_{tag}@skillsphere.test",
         email_verified=True,
         profile_complete=True,
+        experience_level=experience,
         skills_teaching=[
-            TeachingSkill(skill_name=s, rating_avg=4.5)
+            TeachingSkill(
+                skill_name=s,
+                rating_avg=rating,
+                video_quality_score=video_score,
+            )
             for s in (skills_teaching or [])
         ],
         skills_learning=list(skills_learning or []),
@@ -79,8 +84,14 @@ async def _build_pool():
         ("two", SKILL_TWO, 2),
     ):
         learners[key] = await _make_user(f"learner_{key}", skills_learning=[skill])
+        # Distinct ratings make the deterministic formula produce a clear,
+        # stable ordering without relying on any LLM score.
         teachers[key] = [
-            await _make_user(f"teacher_{key}_{i}", skills_teaching=[skill])
+            await _make_user(
+                f"teacher_{key}_{i}",
+                skills_teaching=[skill],
+                rating=3.0 + i * 0.2,
+            )
             for i in range(count)
         ]
     learners["none"] = await _make_user("learner_none", skills_learning=[SKILL_NONE])
@@ -95,10 +106,10 @@ def pool():
 
 
 def _rank_factory(pairs):
-    """Fake `_gemini_rank` returning entries exactly in the given order."""
+    """Fake explanation LLM. `score` is included to prove it is ignored."""
     async def _fake_rank(candidates_data, learner_context):
         return [
-            {"user_id": uid, "score": float(score), "reason": f"AI ranked {score}"}
+            {"user_id": uid, "score": float(score), "reason": f"explained {score}"}
             for uid, score in pairs
         ]
     return _fake_rank
@@ -130,7 +141,7 @@ def test_five_candidates_return_five_recommendations(pool, monkeypatch):
     learner = pool["learners"]["five"]
     teacher_ids = sorted(str(t.id) for t in pool["teachers"]["five"])
 
-    pairs = list(zip(teacher_ids, [95, 91, 87, 82, 78]))
+    pairs = [(uid, 95 - i) for i, uid in enumerate(teacher_ids)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
 
     matches = run(
@@ -153,21 +164,26 @@ def test_five_candidates_return_five_recommendations(pool, monkeypatch):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# TEST 2 — results sorted by score, highest → lowest
+# TEST 2 — results sorted by formula score, highest → lowest
 # ──────────────────────────────────────────────────────────────────────
 def test_results_are_sorted_highest_first(pool, monkeypatch):
     learner = pool["learners"]["five"]
-    teacher_ids = [str(t.id) for t in pool["teachers"]["five"]]
+    teachers = pool["teachers"]["five"]
 
-    # Gemini returns scores in scrambled order.
-    scrambled = [71, 95, 82, 90, 76]
-    pairs = list(zip(teacher_ids, scrambled))
+    # Explanation order is deliberately scrambled; scores must not follow it.
+    scrambled = list(reversed([str(t.id) for t in teachers]))
+    pairs = [(uid, 71 + i) for i, uid in enumerate(scrambled)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
 
     matches = run(
         matching_svc.get_matches_for_user(str(learner.id), limit=5, force=True)
     )
-    assert _scores(matches) == [95, 90, 82, 76, 71]
+    scores = _scores(matches)
+
+    # Highest rating (last teacher) must rank first, lowest last.
+    assert scores == sorted(scores, reverse=True)
+    assert matches[0]["user_id"] == str(teachers[-1].id)
+    assert matches[-1]["user_id"] == str(teachers[0].id)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -175,17 +191,19 @@ def test_results_are_sorted_highest_first(pool, monkeypatch):
 # ──────────────────────────────────────────────────────────────────────
 def test_eight_candidates_return_top_five(pool, monkeypatch):
     learner = pool["learners"]["eight"]
-    teacher_ids = [str(t.id) for t in pool["teachers"]["eight"]]
+    teachers = pool["teachers"]["eight"]
+    teacher_ids = [str(t.id) for t in teachers]
 
-    pairs = list(zip(teacher_ids, [55, 66, 77, 88, 99, 61, 72, 84]))
+    pairs = [(uid, 55 + i) for i, uid in enumerate(teacher_ids)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
 
     matches = run(
         matching_svc.get_matches_for_user(str(learner.id), limit=5, force=True)
     )
     assert len(matches) == 5
-    assert _scores(matches) == [99, 88, 84, 77, 72]
-    assert set(m["user_id"] for m in matches) <= set(teacher_ids)
+    assert _scores(matches) == sorted(_scores(matches), reverse=True)
+    # Top five are the five highest-rated teachers (indices 7..3).
+    assert {m["user_id"] for m in matches} == set(teacher_ids[3:])
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -195,24 +213,25 @@ def test_three_candidates_return_three(pool, monkeypatch):
     learner = pool["learners"]["three"]
     teacher_ids = [str(t.id) for t in pool["teachers"]["three"]]
 
-    pairs = list(zip(teacher_ids, [80, 65, 95]))
+    pairs = [(uid, 80 - i) for i, uid in enumerate(teacher_ids)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
 
     matches = run(
         matching_svc.get_matches_for_user(str(learner.id), limit=5, force=True)
     )
     assert len(matches) == 3
-    assert _scores(matches) == [95, 80, 65]
+    assert _scores(matches) == sorted(_scores(matches), reverse=True)
     assert {m["user_id"] for m in matches} == set(teacher_ids)
 
 
 # ──────────────────────────────────────────────────────────────────────
-# TEST 5 — duplicate user_ids deduplicated, highest score kept
+# TEST 5 — one entry per user, stable tie ordering
 # ──────────────────────────────────────────────────────────────────────
 def test_duplicate_user_ids_are_deduplicated(pool, monkeypatch):
-    # Only 2 eligible users for this learner, but Gemini emits A twice.
     learner = pool["learners"]["two"]
-    teacher_ids = [str(t.id) for t in pool["teachers"]["two"]]
+    teachers = pool["teachers"]["two"]
+    # Highest-rated teacher ranks first; one entry per user.
+    teacher_ids = sorted(str(t.id) for t in teachers)
 
     pairs = [(teacher_ids[0], 95), (teacher_ids[0], 82), (teacher_ids[1], 90)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
@@ -223,8 +242,8 @@ def test_duplicate_user_ids_are_deduplicated(pool, monkeypatch):
     result_ids = [m["user_id"] for m in matches]
     assert len(matches) == 2
     assert len(set(result_ids)) == 2
-    assert result_ids[0] == teacher_ids[0]
-    assert _scores(matches) == [95, 90]
+    # The teacher with the higher rating is index 1 in creation order.
+    assert result_ids[0] == str(teachers[1].id)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -262,12 +281,14 @@ def test_cached_results_are_deduped_and_sorted_on_read(pool):
             "reason": "cached",
         }
 
-    # Simulate a legacy cache written unsorted with a duplicate entry.
+    # Simulate an old cache written unsorted with a duplicate entry.
     learner.cached_matches = [
         entry(teacher_ids[1], 70),
         entry(teacher_ids[0], 95),
         entry(teacher_ids[1], 85),
     ]
+    candidates = run(matching_svc._db_filter(learner))
+    learner.cached_matches_inputs_hash = matching_svc._inputs_hash(learner, candidates)
     learner.cached_matches_signature = matching_svc._matches_signature(learner)
     learner.cached_matches_updated_at = datetime.utcnow()
     run(learner.save())
@@ -280,13 +301,13 @@ def test_cached_results_are_deduped_and_sorted_on_read(pool):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# TEST 8 — Gemini ranks fewer than eligible → topped up with local scores
+# TEST 8 — every eligible candidate is returned even when the LLM describes
+# only a subset (the LLM never decides who is included or what score they get)
 # ──────────────────────────────────────────────────────────────────────
-def test_backfill_when_gemini_ranks_only_two(pool, monkeypatch):
+def test_backfill_when_gemini_describes_only_two(pool, monkeypatch):
     learner = pool["learners"]["five"]
     teacher_ids = sorted(str(t.id) for t in pool["teachers"]["five"])
 
-    # Gemini only ranks 2 of the 5 eligible candidates.
     pairs = [(teacher_ids[0], 95), (teacher_ids[1], 91)]
     monkeypatch.setattr(matching_svc, "_gemini_rank", _rank_factory(pairs))
 
@@ -296,4 +317,6 @@ def test_backfill_when_gemini_ranks_only_two(pool, monkeypatch):
     assert len(matches) == 5
     assert set(m["user_id"] for m in matches) == set(teacher_ids)
     assert _scores(matches) == sorted(_scores(matches), reverse=True)
-    assert _scores(matches)[:2] == [95, 91]
+    # Missing explanations fall back to a deterministic template.
+    for m in matches:
+        assert m["reason"]

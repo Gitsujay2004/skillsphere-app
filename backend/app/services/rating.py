@@ -31,4 +31,10 @@ async def recalculate_skill_rating(to_user_id, skill_name: str) -> Optional[floa
                 await teacher.save()
                 break
 
+    # The new average feeds the 40% rating component for every learner who has
+    # this teacher in their cached match list.
+    from app.services.matching import invalidate_matches_for_candidate
+
+    await invalidate_matches_for_candidate(str(to_user_id))
+
     return avg

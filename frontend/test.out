@@ -1,0 +1,48 @@
+
+> skillsphere-frontend@1.0.0 test
+> node --test
+
+✔ parses a plain quoted filename (2.6992ms)
+✔ parses an unquoted filename (1.1457ms)
+✔ prefers the RFC 5987 encoded filename (2.2147ms)
+✔ returns null when no filename is present (0.6231ms)
+✔ returns the blob and filename for a successful PDF response (94.2845ms)
+✔ rejects an empty PDF response instead of downloading it (3.9032ms)
+✔ rejects a 200 response whose body is not PDF content (2.1898ms)
+✔ throws the backend detail on a JSON error and never returns a blob (2.0328ms)
+✔ falls back to a status message for a non-JSON error body (2.0305ms)
+✔ triggers a download using the supplied filename (3.5897ms)
+✔ audio MIME prefers Opus WebM, then MP4 for Safari (3.0931ms)
+✔ frame signatures detect identical and changed downscaled frames (2.7696ms)
+✔ frame diff threshold is configurable and rejects mismatched sizes (0.4344ms)
+✔ normalizes backend notes statuses (3.6414ms)
+✔ polls only while queued or processing (0.5345ms)
+✔ builds preparing button state with stage label (0.7066ms)
+✔ builds done and downloading button states (2.5053ms)
+✔ builds failed state with retry and message (0.6598ms)
+✔ maps useful API errors (1.1776ms)
+✔ labels known notes stages (0.4986ms)
+✔ classifyRemoteTrack distinguishes screen share vs camera deterministically even without camera video (7.2104ms)
+✔ selectSupportedRecordingMimeType chooses best codec and handles unsupported environments (0.7325ms)
+✔ selectSupportedAudioRecordingMimeType prefers opus audio-only mime (0.6309ms)
+✔ framesAreNearlyIdentical skips unchanged frames but detects real changes (1.3697ms)
+✔ computeAspectFitRect preserves aspect ratio inside canvas bounds (12.0333ms)
+✔ formatRecordingDuration formats seconds as MM:SS and HH:MM:SS (0.7412ms)
+✔ resolveSessionNotesPdfFilename builds meaningful SkillSphere PDF filenames (1.4317ms)
+✔ isScreenShareSupported only true when getDisplayMedia exists (2.2678ms)
+✔ clampZoom keeps zoom within bounds and ignores invalid values (1.2737ms)
+✔ stepZoom zooms in/out by a step and clamps to [1, 4] (1.3042ms)
+✔ buildIceServers uses STUN by default and appends configured TURN (1.6772ms)
+✔ buildIceServers honors a custom STUN URL (1.5879ms)
+✔ skillsMatch handles casing, punctuation, short skills, and keeps distinct skills separate (3.0304ms)
+✔ mergeConnectedStudents includes students from requests, sessions, and liveSessions while excluding cancelled (3.1593ms)
+✔ resolveTeachingSkill and buildSkillOptions normalize variants to canonical teaching skill (2.6888ms)
+✔ validateScheduleForm rejects missing fields and past date/time, accepts future date/time (2.1542ms)
+ℹ tests 36
+ℹ suites 0
+ℹ pass 36
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 418.7809

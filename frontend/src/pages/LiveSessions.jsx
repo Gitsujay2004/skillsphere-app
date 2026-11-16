@@ -1,11 +1,10 @@
 
 import { useState, useEffect } from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
-import { triggerDownload } from "../lib/downloadFilename.mjs";
-import { resolveSessionNotesPdfFilename } from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
+import NotesDownloadButton from "../components/NotesDownloadButton.jsx";
 import RateSessionModal from "../components/RateSessionModal.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
@@ -13,15 +12,16 @@ import Badge from "../ui/Badge.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner, { SkeletonList } from "../ui/Spinner.jsx";
 import EmptyState from "../ui/EmptyState.jsx";
-import { Calendar, Clock, FileText, MonitorPlay, Star, X } from "lucide-react";
+import { Calendar, Clock, MonitorPlay, Star, X } from "lucide-react";
+import { showError, showToast } from "../lib/toast.js";
 import {
   formatDateTime,
   getTimeUntilSession,
-  isWithinSessionWindow,
 } from "../lib/dateUtils.js";
 
 export default function LiveSessions() {
   const { user } = useAuth();
+  const navigate = useNavigate();
   useSetTitle("Live Sessions");
   const [sessions, setSessions] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -30,9 +30,8 @@ export default function LiveSessions() {
   const [cancellingId, setCancellingId] = useState(null);
   const [confirmCancelId, setConfirmCancelId] = useState(null);
   const [rateSession, setRateSession] = useState(null);
-  const [videoPdfId, setVideoPdfId] = useState(null);
-  const [notesPdfId, setNotesPdfId] = useState(null);
-  const [videoPdfNotice, setVideoPdfNotice] = useState(null);
+  const [startingId, setStartingId] = useState(null);
+
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 30000);
@@ -49,35 +48,32 @@ export default function LiveSessions() {
   // "Join" without the student having to reload the page.
   useEffect(() => {
     if (!user) return;
-    const id = setInterval(loadLiveSessions, 15000);
+    const id = setInterval(() => loadLiveSessions(true), 7000);
     return () => clearInterval(id);
   }, [user]);
 
-  async function loadLiveSessions() {
-    setLoading(true);
+  async function loadLiveSessions(silent = false) {
+    if (!silent) setLoading(true);
     try {
       const response = await api.listLiveSessions();
       setSessions(response.live_sessions || []);
     } catch (error) {
       console.error("Failed to load live sessions:", error);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }
 
-  // Re-derive session buckets every render using effective_status + live time checks.
-  // `now` ticks every 30s so categories update in real time.
+  // Only a teacher-started session is live; the scheduled time window alone
+  // must not enable joining.
   const upcomingSessions = sessions.filter(
-    (s) => s.status !== "live" && s.effective_status === "upcoming"
-  );
-  const liveNowSessions = sessions.filter(
     (s) =>
-      s.status === "live" ||
-      s.effective_status === "live" ||
-      (s.effective_status === "upcoming" && isWithinSessionWindow(s.scheduled_time, s.duration_minutes))
+      s.status === "scheduled" &&
+      (s.effective_status === "upcoming" || s.effective_status === "live")
   );
+  const liveNowSessions = sessions.filter((s) => s.status === "live");
   const expiredSessions = sessions.filter(
-    (s) => s.status !== "live" && s.effective_status === "expired"
+    (s) => s.status === "scheduled" && s.effective_status === "expired"
   );
   const pastSessions = sessions.filter(
     (s) =>
@@ -86,11 +82,7 @@ export default function LiveSessions() {
   );
 
   function canJoinSession(session) {
-    return (
-      session.status === "live" ||
-      session.effective_status === "live" ||
-      isWithinSessionWindow(session.scheduled_time, session.duration_minutes)
-    );
+    return session.status === "live";
   }
 
   async function handleCancelSession(sessionId) {
@@ -101,47 +93,25 @@ export default function LiveSessions() {
       await loadLiveSessions();
     } catch (err) {
       console.error("Failed to cancel session:", err);
+      showError(err);
     } finally {
       setCancellingId(null);
     }
   }
 
-  async function handleGenerateVideoPdf(session) {
-    if (videoPdfId) return; // one generation at a time — ignore duplicate clicks
-    setVideoPdfId(session.id);
-    setVideoPdfNotice(null);
+  async function handleStartSession(sessionId) {
+    if (startingId) return;
+    setStartingId(sessionId);
     try {
-      const { blob, filename } = await api.downloadVideoNotesPdf(session.id);
-      const fallbackName = `${(session.skill || "session").replace(/[^\w.-]+/g, "_")}_video_notes.pdf`;
-      triggerDownload(blob, filename || fallbackName);
-      setVideoPdfNotice({ type: "success", sessionId: session.id, message: "PDF download started." });
+      await api.updateLiveSessionStatus(sessionId, "live");
+      await loadLiveSessions(true);
+      navigate(`/classroom/${sessionId}`);
     } catch (err) {
-      setVideoPdfNotice({
-        type: "error",
-        sessionId: session.id,
-        message: err.message || "Failed to generate the PDF. Please try again.",
-      });
+      console.error("Failed to start session:", err);
+      showError(err);
+      await loadLiveSessions(true);
     } finally {
-      setVideoPdfId(null);
-    }
-  }
-
-  async function handleDownloadNotesPdf(session) {
-    if (notesPdfId) return;
-    setNotesPdfId(session.id);
-    setVideoPdfNotice(null);
-    try {
-      const { blob, filename } = await api.downloadSessionNotesPdf(session.id);
-      triggerDownload(blob, resolveSessionNotesPdfFilename(session.skill, filename));
-      setVideoPdfNotice({ type: "success", sessionId: session.id, message: "Session Notes PDF download started." });
-    } catch (err) {
-      setVideoPdfNotice({
-        type: "error",
-        sessionId: session.id,
-        message: err.message || "Failed to download the PDF. Please try again.",
-      });
-    } finally {
-      setNotesPdfId(null);
+      setStartingId(null);
     }
   }
 
@@ -186,7 +156,10 @@ export default function LiveSessions() {
                         <div className="p-5 border-b border-stone-100 dark:border-stone-700">
                           <div className="flex items-start justify-between mb-3">
                             <Avatar src={session.other_user?.profile_photo} name={session.other_user?.name} size="md" color="mint" />
-                            <Badge variant="success">Upcoming</Badge>
+                            <div className="flex items-center gap-2">
+                              <Badge variant="success">Upcoming</Badge>
+                              {session.status === "live" && <Badge variant="danger">Live now</Badge>}
+                            </div>
                           </div>
                           <h3 className="card-title mb-1">
                             {session.title || session.skill}
@@ -211,14 +184,26 @@ export default function LiveSessions() {
                           </div>
                         </div>
                         <div className="p-4 bg-stone-50 dark:bg-stone-800/50 space-y-2">
-                          <Button
-                            variant="primary"
-                            className="w-full"
-                            disabled={!canJoinSession(session)}
-                            onClick={() => setSelectedSession(session)}
-                          >
-                            {canJoinSession(session) ? "Join Class" : `Starts in ${timeUntil}`}
-                          </Button>
+                          {session.my_role === "teacher" && session.status !== "live" ? (
+                            <Button
+                              variant="primary"
+                              className="w-full"
+                              disabled={startingId === session.id}
+                              onClick={() => handleStartSession(session.id)}
+                            >
+                              {startingId === session.id ? "Starting..." : "Start Class"}
+                            </Button>
+                          ) : (
+                            <Button
+                              variant="primary"
+                              className="w-full"
+                              disabled={!canJoinSession(session)}
+                              title={!canJoinSession(session) ? "Waiting for teacher to start" : undefined}
+                              onClick={() => setSelectedSession(session)}
+                            >
+                              {canJoinSession(session) ? "Join Class" : `Starts in ${timeUntil}`}
+                            </Button>
+                          )}
 
                           {session.my_role === "teacher" && (
                             <div className="text-center">
@@ -340,49 +325,13 @@ export default function LiveSessions() {
                             {hasNotes ? "View Notes & Recording" : "Notes, Recording & PDF"}
                           </Link>
 
-                          <Button
+                          <NotesDownloadButton
+                            liveSessionId={session.id}
+                            skill={session.skill}
                             variant="secondary"
                             size="sm"
                             className="w-full"
-                            loading={notesPdfId === session.id}
-                            disabled={notesPdfId !== null && notesPdfId !== session.id}
-                            onClick={() => handleDownloadNotesPdf(session)}
-                          >
-                            <FileText size={14} />
-                            {notesPdfId === session.id ? "Preparing PDF..." : "Download Session PDF"}
-                          </Button>
-
-                          {(session.can_view_recording ?? session.has_recording) && (
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              className="w-full"
-                              loading={videoPdfId === session.id}
-                              disabled={videoPdfId !== null && videoPdfId !== session.id}
-                              onClick={() => handleGenerateVideoPdf(session)}
-                            >
-                              {videoPdfId === session.id ? (
-                                "Generating PDF…"
-                              ) : (
-                                <>
-                                  <FileText size={14} />
-                                  Video to PDF
-                                </>
-                              )}
-                            </Button>
-                          )}
-
-                          {videoPdfNotice?.sessionId === session.id && (
-                            <p
-                              className={`text-xs text-center ${
-                                videoPdfNotice.type === "success"
-                                  ? "text-mint-600 dark:text-mint-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }`}
-                            >
-                              {videoPdfNotice.message}
-                            </p>
-                          )}
+                          />
 
                           {session.my_role === "student" && session.effective_status === "completed" && !session.has_reviewed && (
                             <button
@@ -544,12 +493,17 @@ export default function LiveSessions() {
                           Enter Live Classroom
                         </Link>
                       ) : (
-                        <Button variant="secondary" className="flex-1" disabled>
+                        <Button
+                          variant="secondary"
+                          className="flex-1"
+                          disabled
+                          title="Waiting for teacher to start"
+                        >
                           {selectedSession.effective_status === "expired"
                             ? "Session expired"
                             : selectedSession.effective_status === "completed"
                             ? "Session completed"
-                            : `Starts ${formatDateTime(selectedSession.scheduled_time).full}`}
+                            : "Waiting for teacher to start"}
                         </Button>
                       )}
 

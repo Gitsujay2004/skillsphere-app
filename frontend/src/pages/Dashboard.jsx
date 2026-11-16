@@ -271,6 +271,8 @@ export default function Dashboard() {
     // Re-fetch whenever the dashboard mounts or the logged-in account
     // switches. Per-user state is reset first so another account's numbers
     // never linger on screen while the fresh data loads.
+    const SIX_H = 6 * 60 * 60 * 1000;
+    const nowTs = Date.now();
     if (prevUserIdRef.current !== userId) {
       prevUserIdRef.current = userId;
       setStats(null);
@@ -282,6 +284,7 @@ export default function Dashboard() {
       setLiveSessionsMap({});
       setMatches([]);
       setMatchesLoading(false);
+      setRecs(null);
     }
 
     api.getSessionStats()
@@ -310,7 +313,31 @@ export default function Dashboard() {
         setLiveSessionsMap(map);
       })
       .catch(() => {});
-  }, [userId]);
+
+    // Auto-load recommendations (cache-first, revalidate if stale >6h)
+    try {
+      const ts = Number(sessionStorage.getItem(dashboard_recs_key + "_ts") || "0");
+      const isStale = !ts || (nowTs - ts) > SIX_H;
+      if (!recs || isStale) {
+        fetchRecs();
+      }
+    } catch {
+      if (!recs) fetchRecs();
+    }
+
+    // Auto-load matches (cache-first, revalidate if stale >6h)
+    if (hasSkills) {
+      try {
+        const ts = Number(sessionStorage.getItem(user_matches_key + "_ts") || "0");
+        const isStale = !ts || (nowTs - ts) > SIX_H;
+        const cached = sessionStorage.getItem(user_matches_key);
+        if (!cached || isStale) fetchMatches(false);
+      } catch {
+        fetchMatches(false);
+      }
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId, skillSignature]);
 
   const hasSkills = teachCount > 0 || learnCount > 0;
 
@@ -321,7 +348,10 @@ export default function Dashboard() {
       .then((data) => {
         const m = data.matches || [];
         setMatches(m);
-        try { sessionStorage.setItem(user_matches_key, JSON.stringify(m)); } catch {}
+        try {
+          sessionStorage.setItem(user_matches_key, JSON.stringify(m));
+          sessionStorage.setItem(user_matches_key + "_ts", String(Date.now()));
+        } catch {}
       })
       .catch(() => {})
       .finally(() => setMatchesLoading(false));
@@ -332,7 +362,10 @@ export default function Dashboard() {
     api.getRecommendations()
       .then((data) => {
         setRecs(data);
-        try { sessionStorage.setItem(dashboard_recs_key, JSON.stringify(data)); } catch {}
+        try {
+          sessionStorage.setItem(dashboard_recs_key, JSON.stringify(data));
+          sessionStorage.setItem(dashboard_recs_key + "_ts", String(Date.now()));
+        } catch {}
       })
       .catch(() => setRecs(null))
       .finally(() => setRecsLoading(false));
@@ -456,7 +489,7 @@ export default function Dashboard() {
                 !hasSkills ? (
                   <Link to="/skills" className="btn-primary">Add Your Skills</Link>
                 ) : (
-                  <button onClick={fetchMatches} className="btn-primary">Find My Matches</button>
+                  <button onClick={() => fetchMatches(false)} className="btn-primary">Find My Matches</button>
                 )
               }
             />

@@ -876,6 +876,10 @@ def generate_notes_pdf(
     skill: str,
     snapshot_images: Optional[list[dict]] = None,
 ) -> bytes:
+    from app.services.notes_pdf import render_notes_pdf
+
+    return render_notes_pdf(notes, skill, snapshot_images=snapshot_images)
+
     if not isinstance(notes, dict):
         notes = {}
 

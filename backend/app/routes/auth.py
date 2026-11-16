@@ -11,7 +11,10 @@ from pydantic import BaseModel, EmailStr, Field, field_validator
 from typing import Optional, Literal
 
 from app.models.user import User, EducationEntry
-from app.services.matching import invalidate_matches_cache
+from app.services.matching import (
+    invalidate_matches_cache,
+    invalidate_matches_for_candidate,
+)
 from app.core.security import (
     hash_password,
     verify_password,
@@ -651,6 +654,9 @@ async def update_profile(
     user.updated_at = datetime.utcnow()
     invalidate_matches_cache(user)
     await user.save()
+    # Experience level is part of the 30% match component for anyone who has
+    # this user as a candidate.
+    await invalidate_matches_for_candidate(str(user.id))
 
     return {
         "id": str(user.id),
@@ -739,7 +745,9 @@ async def update_availability(
 
     user.availability = slots
     user.updated_at = datetime.utcnow()
+    invalidate_matches_cache(user)
     await user.save()
+    await invalidate_matches_for_candidate(str(user.id))
 
     return {
         "availability": [

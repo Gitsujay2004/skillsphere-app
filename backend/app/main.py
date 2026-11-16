@@ -30,6 +30,14 @@ logger = logging.getLogger("skillsphere")
 async def lifespan(app: FastAPI):
     await init_db()
 
+    try:
+        from app.services import local_notes
+
+        recovery = await local_notes.startup_recovery()
+        logger.info("[STARTUP] Notes pipeline recovery: %s", recovery)
+    except Exception:
+        logger.exception("[STARTUP] Notes pipeline recovery failed")
+
     _placeholder_keys = {"", "your_gemini_api_key_here", "CHANGE_ME", "REPLACE_ME"}
     if settings.gemini_api_key in _placeholder_keys:
         logger.warning(
