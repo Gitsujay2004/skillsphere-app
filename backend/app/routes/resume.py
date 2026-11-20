@@ -1,15 +1,18 @@
+import hashlib
 import os
 import secrets
-import json
 import traceback
 import logging
+import uuid
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, status
 
 from app.models.user import User
 from app.core.security import get_current_user
-from app.core.gemini import get_gemini_client
+from app.core.gemini import generate_with_fallback
+from app.services.matching import invalidate_matches_for_candidate
+from app.services import resume_analysis as resume_service
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +26,7 @@ ALLOWED_RESUME = {
     "application/pdf",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
-MAX_RESUME = 5 * 1024 * 1024  # 5 MB
+MAX_RESUME = 5 * 1024 * 1024
 
 
 def _delete_file(url: str | None):
@@ -84,42 +87,66 @@ def _extract_resume_text(filepath: str) -> tuple[str, str | None]:
     return "", "unknown_format"
 
 
-ANALYSIS_PROMPT = """You are a career and skills analyst. Analyze the following resume text and provide a JSON response.
+def _file_hash(filepath: str) -> str:
+    digest = hashlib.sha256()
+    with open(filepath, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
-Resume text:
----
-{resume_text}
----
 
-Respond with ONLY valid JSON (no markdown, no explanation) in this exact format:
-{{
-  "resume_skills": ["skill1", "skill2", ...],
-  "skill_gaps": ["gap1", "gap2", ...],
-  "recommended_skills_to_learn": [
-    {{"skill": "Skill Name", "reason": "Brief reason why this skill is valuable"}},
-    ...
-  ],
-  "summary": "A 2-3 sentence professional summary of what this resume conveys and the candidate's apparent focus area.",
-  "resume_feedback": {{
-    "strengths": ["Strength 1", "Strength 2", ...],
-    "weaknesses": ["Weakness 1", "Weakness 2", ...],
-    "formatting_suggestions": ["Suggestion 1", "Suggestion 2", ...],
-    "missing_sections": ["Missing section 1", "Missing section 2", ...],
-    "improvement_tips": ["Tip 1", "Tip 2", ...]
-  }}
-}}
+def _file_path(resume_url: str | None) -> str:
+    return os.path.join(UPLOAD_DIR, (resume_url or "").lstrip("/api/uploads/"))
 
-Guidelines:
-- resume_skills: Extract ALL technical skills, tools, frameworks, programming languages, and methodologies mentioned.
-- skill_gaps: Identify 3-6 skills that are currently in high demand in the tech industry but are missing from this resume.
-- recommended_skills_to_learn: Suggest 4-8 skills with brief reasons, prioritized by market relevance.
-- summary: Professional, constructive tone. Focus on the candidate's strengths and potential growth areas.
-- resume_feedback.strengths: 3-5 specific strengths visible in this resume (e.g. strong project descriptions, relevant certifications, clear career progression).
-- resume_feedback.weaknesses: 3-5 specific weaknesses or areas that need work (e.g. vague bullet points, no quantifiable results, outdated skills emphasized).
-- resume_feedback.formatting_suggestions: 3-5 actionable formatting/layout suggestions (e.g. "Use consistent date formatting", "Limit resume to 1-2 pages", "Use bullet points instead of paragraphs").
-- resume_feedback.missing_sections: List any commonly expected sections that are absent (e.g. "No projects section", "No measurable achievements", "No professional summary", "No certifications section").
-- resume_feedback.improvement_tips: 5-8 specific, actionable tips the user can apply to improve their resume (e.g. "Add quantifiable results to work experience bullets", "Tailor your summary to your target role", "Include links to GitHub/portfolio projects").
-"""
+
+def _analysis_response(analysis: dict, analyzed_at: datetime, cached: bool = False) -> dict:
+    return {
+        "analysis": analysis,
+        "analyzed_at": analyzed_at.isoformat() if isinstance(analyzed_at, datetime) else analyzed_at,
+        "cached": cached,
+    }
+
+
+def _raise_extraction_error(extract_error: str | None):
+    if extract_error == "scanned":
+        raise HTTPException(
+            status_code=400,
+            detail="This appears to be a scanned/image-based PDF with no selectable text. "
+                   "Please upload a text-based PDF or a DOCX file instead.",
+        )
+    if extract_error == "legacy_doc":
+        raise HTTPException(
+            status_code=400,
+            detail="Legacy .doc format is not supported. Please open the file in Word or "
+                   "Google Docs and re-save it as .docx, then upload again.",
+        )
+    if extract_error == "empty":
+        raise HTTPException(
+            status_code=400,
+            detail="The file appears to be empty or contains no readable text. "
+                   "Please check the file and try again.",
+        )
+    if extract_error and extract_error.startswith(("PDF read error", "DOCX read error")):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to read the resume file: {extract_error.split(': ', 1)[-1]}. "
+                   "The file may be corrupted — please re-upload.",
+        )
+    raise HTTPException(
+        status_code=400,
+        detail="Could not extract text from the resume file. "
+               "Please ensure the file is not corrupted and try again.",
+    )
+
+
+async def _fresh_user(user: User) -> User:
+    current = await User.get(user.id)
+    return current or user
+
+
+async def _clear_derived_state(user: User) -> None:
+    await resume_service.clear_resume_derived_caches(user)
+    await invalidate_matches_for_candidate(str(user.id))
 
 
 @router.post("/upload", status_code=status.HTTP_201_CREATED)
@@ -130,43 +157,64 @@ async def upload_resume(
     if resume.content_type not in ALLOWED_RESUME:
         raise HTTPException(status_code=400, detail="Only PDF and DOCX files are accepted")
 
-    ext = resume.filename.rsplit(".", 1)[-1].lower() if "." in resume.filename else "pdf"
+    original_filename = resume.filename or "resume"
+    ext = original_filename.rsplit(".", 1)[-1].lower() if "." in original_filename else "pdf"
     if ext == "doc":
         raise HTTPException(status_code=400, detail="Legacy .doc format is not supported. Please save your file as .docx and try again.")
     if ext not in ("pdf", "docx"):
         raise HTTPException(status_code=400, detail="Only PDF and DOCX files are accepted")
 
-    filename = f"{secrets.token_urlsafe(24)}.{ext}"
-    filepath = os.path.join(RESUME_DIR, filename)
+    async with resume_service.resume_lock(user.id):
+        current = await _fresh_user(user)
+        filename = f"{secrets.token_urlsafe(24)}.{ext}"
+        filepath = os.path.join(RESUME_DIR, filename)
+        digest = hashlib.sha256()
+        size = 0
+        with open(filepath, "wb") as f:
+            while chunk := await resume.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_RESUME:
+                    f.close()
+                    os.remove(filepath)
+                    raise HTTPException(status_code=400, detail="Resume exceeds 5 MB limit")
+                digest.update(chunk)
+                f.write(chunk)
 
-    size = 0
-    with open(filepath, "wb") as f:
-        while chunk := await resume.read(1024 * 1024):
-            size += len(chunk)
-            if size > MAX_RESUME:
-                os.remove(filepath)
-                raise HTTPException(status_code=400, detail="Resume exceeds 5 MB limit")
-            f.write(chunk)
+        old_url = current.resume_url
+        current.resume_url = f"/api/uploads/resumes/{filename}"
+        current.resume_id = str(uuid.uuid4())
+        current.resume_filename = original_filename
+        current.resume_content_hash = digest.hexdigest()
+        current.resume_analysis = None
+        current.resume_analysis_updated_at = None
+        current.updated_at = datetime.utcnow()
+        await _clear_derived_state(current)
+        await current.save()
+        _delete_file(old_url)
 
-    _delete_file(user.resume_url)
-    user.resume_url = f"/api/uploads/resumes/{filename}"
-    user.resume_analysis = None
-    user.resume_analysis_updated_at = None
-    user.updated_at = datetime.utcnow()
-    await user.save()
-
-    return {"resume_url": user.resume_url}
+        return {
+            "resume_url": current.resume_url,
+            "resume_id": current.resume_id,
+            "resume_content_hash": current.resume_content_hash,
+        }
 
 
 @router.delete("")
 async def remove_resume(user: User = Depends(get_current_user)):
-    _delete_file(user.resume_url)
-    user.resume_url = None
-    user.resume_analysis = None
-    user.resume_analysis_updated_at = None
-    user.updated_at = datetime.utcnow()
-    await user.save()
-    return {"message": "Resume removed"}
+    async with resume_service.resume_lock(user.id):
+        current = await _fresh_user(user)
+        old_url = current.resume_url
+        current.resume_url = None
+        current.resume_id = None
+        current.resume_filename = None
+        current.resume_content_hash = None
+        current.resume_analysis = None
+        current.resume_analysis_updated_at = None
+        current.updated_at = datetime.utcnow()
+        await _clear_derived_state(current)
+        await current.save()
+        _delete_file(old_url)
+        return {"message": "Resume removed"}
 
 
 @router.post("/analyze")
@@ -174,76 +222,72 @@ async def analyze_resume(
     force: bool = Query(False),
     user: User = Depends(get_current_user),
 ):
-    if not user.resume_url:
-        raise HTTPException(status_code=400, detail="No resume uploaded")
+    async with resume_service.resume_lock(user.id):
+        current = await _fresh_user(user)
+        if not current.resume_url:
+            raise HTTPException(status_code=400, detail="No resume uploaded")
 
-    if not force and user.resume_analysis and user.resume_analysis_updated_at:
-        return {
-            "analysis": user.resume_analysis,
-            "analyzed_at": user.resume_analysis_updated_at.isoformat(),
-        }
+        cached_user_analysis = resume_service.current_analysis_for_user(current)
+        if (
+            not force
+            and cached_user_analysis
+            and current.resume_analysis_updated_at
+        ):
+            return _analysis_response(cached_user_analysis, current.resume_analysis_updated_at, True)
 
-    filepath = os.path.join(UPLOAD_DIR, user.resume_url.lstrip("/api/uploads/"))
-    if not os.path.exists(filepath):
-        raise HTTPException(status_code=404, detail="Resume file not found on server")
+        filepath = _file_path(current.resume_url)
+        if not os.path.exists(filepath):
+            raise HTTPException(status_code=404, detail="Resume file not found on server")
 
-    resume_text, extract_error = _extract_resume_text(filepath)
+        content_hash = _file_hash(filepath)
+        if current.resume_content_hash != content_hash:
+            current.resume_content_hash = content_hash
+            current.resume_analysis = None
+            current.resume_analysis_updated_at = None
+            await _clear_derived_state(current)
 
-    if not resume_text.strip():
-        if extract_error == "scanned":
-            raise HTTPException(
-                status_code=400,
-                detail="This appears to be a scanned/image-based PDF with no selectable text. "
-                       "Please upload a text-based PDF or a DOCX file instead.",
+        resume_text, extract_error = _extract_resume_text(filepath)
+        if not resume_text.strip():
+            _raise_extraction_error(extract_error)
+
+        stored_analysis = await resume_service.find_analysis_by_hash(current.id, content_hash)
+        if stored_analysis and not force:
+            analysis = resume_service.attach_resume_identity(
+                stored_analysis.analysis,
+                resume_id=stored_analysis.resume_id,
+                content_hash=content_hash,
+                resume_url=current.resume_url or "",
+                resume_filename=current.resume_filename or "",
             )
-        elif extract_error == "legacy_doc":
-            raise HTTPException(
-                status_code=400,
-                detail="Legacy .doc format is not supported. Please open the file in Word or "
-                       "Google Docs and re-save it as .docx, then upload again.",
-            )
-        elif extract_error == "empty":
-            raise HTTPException(
-                status_code=400,
-                detail="The file appears to be empty or contains no readable text. "
-                       "Please check the file and try again.",
-            )
-        elif extract_error and extract_error.startswith(("PDF read error", "DOCX read error")):
-            raise HTTPException(
-                status_code=400,
-                detail=f"Failed to read the resume file: {extract_error.split(': ', 1)[-1]}. "
-                       "The file may be corrupted — please re-upload.",
-            )
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Could not extract text from the resume file. "
-                       "Please ensure the file is not corrupted and try again.",
-            )
+            current.resume_id = stored_analysis.resume_id
+            current.resume_content_hash = content_hash
+            current.resume_analysis = analysis
+            current.resume_analysis_updated_at = stored_analysis.updated_at
+            current.updated_at = datetime.utcnow()
+            await current.save()
+            return _analysis_response(analysis, stored_analysis.updated_at, True)
 
-    try:
-        model = get_gemini_client()
-        if not model:
-            raise HTTPException(status_code=503, detail="AI analysis is currently unavailable — Gemini API key is not configured")
-        response = model.generate_content(ANALYSIS_PROMPT.format(resume_text=resume_text[:15000]))
-        raw = response.text.strip()
-        if raw.startswith("```"):
-            raw = raw.split("\n", 1)[1] if "\n" in raw else raw[3:]
-            if raw.endswith("```"):
-                raw = raw[:-3]
-            raw = raw.strip()
-        analysis = json.loads(raw)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=500, detail="Could not parse analysis result — please try again")
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Analysis failed — please try again later")
-
-    user.resume_analysis = analysis
-    user.resume_analysis_updated_at = datetime.utcnow()
-    user.updated_at = datetime.utcnow()
-    await user.save()
-
-    return {"analysis": analysis, "analyzed_at": user.resume_analysis_updated_at.isoformat()}
+        analysis = await resume_service.build_analysis(resume_text, current.resume_filename or "")
+        stored = await resume_service.upsert_analysis(
+            user_id=current.id,
+            resume_id=current.resume_id or str(uuid.uuid4()),
+            content_hash=content_hash,
+            resume_filename=current.resume_filename or "",
+            resume_url=current.resume_url or "",
+            extracted_text=resume_text,
+            analysis=analysis,
+        )
+        analysis = resume_service.attach_resume_identity(
+            analysis,
+            resume_id=stored.resume_id,
+            content_hash=content_hash,
+            resume_url=current.resume_url or "",
+            resume_filename=current.resume_filename or "",
+        )
+        current.resume_id = stored.resume_id
+        current.resume_content_hash = content_hash
+        current.resume_analysis = analysis
+        current.resume_analysis_updated_at = stored.updated_at
+        current.updated_at = datetime.utcnow()
+        await current.save()
+        return _analysis_response(analysis, stored.updated_at, False)

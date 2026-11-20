@@ -49,31 +49,50 @@ async function uploadRequest(method, path, formData, options = {}) {
   const headers = {
     ...authHeaders(),
   };
+  const attempts = Math.max(1, Number(options.attempts) || 1);
+  const retryDelayMs = Math.max(0, Number(options.retryDelayMs) || 400);
+  let lastError = null;
 
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers,
-    body: formData,
-    keepalive: Boolean(options.keepalive),
-  });
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const res = await fetch(`${BASE}${path}`, {
+        method,
+        headers,
+        body: formData,
+        keepalive: Boolean(options.keepalive),
+      });
 
-  const text = await res.text();
-  let data;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    if (!res.ok) {
-      throw new Error(`Something went wrong — ${res.status}`);
+      const text = await res.text();
+      let data;
+      try {
+        data = JSON.parse(text);
+      } catch {
+        if (!res.ok) {
+          const err = new Error(`Something went wrong — ${res.status}`);
+          err.status = res.status;
+          throw err;
+        }
+        throw new Error("Unexpected response from server");
+      }
+
+      if (!res.ok) {
+        const message = data.detail || data.message || "Upload failed";
+        const err = new Error(typeof message === "string" ? message : JSON.stringify(message));
+        err.status = res.status;
+        if (typeof data.error === "string") err.code = data.error;
+        throw err;
+      }
+
+      return data;
+    } catch (err) {
+      lastError = err;
+      const retryable = err?.status === undefined || err.status === 429 || err.status >= 500;
+      if (!retryable || attempt >= attempts) throw err;
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
     }
-    throw new Error("Unexpected response from server");
   }
 
-  if (!res.ok) {
-    const message = data.detail || data.message || "Upload failed";
-    throw new Error(typeof message === "string" ? message : JSON.stringify(message));
-  }
-
-  return data;
+  throw lastError || new Error("Upload failed");
 }
 
 export const api = {
@@ -228,6 +247,16 @@ export const api = {
   },
 
   // Recording & Snapshots (GridFS, participant-authorized)
+  recordingStreamUrl: (liveSessionId) => {
+    const token = getToken();
+    const query = token ? `?token=${encodeURIComponent(token)}` : "";
+    return `${BASE}/live-sessions/${liveSessionId}/recording${query}`;
+  },
+  recordingDownloadUrl: (liveSessionId) => {
+    const token = getToken();
+    const query = token ? `?download=true&token=${encodeURIComponent(token)}` : "?download=true";
+    return `${BASE}/live-sessions/${liveSessionId}/recording${query}`;
+  },
   uploadRecording: (liveSessionId, formData, options) =>
     uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/upload`, formData, options),
   uploadRecordingChunk: (liveSessionId, formData, options) =>
@@ -255,9 +284,21 @@ export const api = {
     return res.blob();
   },
   uploadScreenSnapshot: (liveSessionId, formData) =>
-    uploadRequest("POST", `/live-sessions/${liveSessionId}/snapshots`, formData),
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/snapshots`, formData, {
+      attempts: 3,
+      retryDelayMs: 500,
+    }),
+  uploadPresentation: (liveSessionId, formData) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/presentation`, formData, {
+      attempts: 2,
+      retryDelayMs: 700,
+    }),
+  getSessionPresentation: (liveSessionId) =>
+    request("GET", `/live-sessions/${liveSessionId}/presentation`),
   listScreenSnapshots: (liveSessionId) =>
     request("GET", `/live-sessions/${liveSessionId}/snapshots`),
+  deleteScreenSnapshot: (liveSessionId, snapshotId) =>
+    request("DELETE", `/live-sessions/${liveSessionId}/snapshots/${snapshotId}`),
   fetchSnapshotBlob: async (liveSessionId, snapshotId) => {
     const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/snapshots/${snapshotId}`, {
       headers: { ...authHeaders() },
@@ -279,8 +320,16 @@ export const api = {
       "GET",
       `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`
     ),
+  updateSessionNotes: (liveSessionId, notes) =>
+    request(
+      "PUT",
+      `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
+      { notes }
+    ),
   getSessionNotesStatus: (liveSessionId) =>
     request("GET", `/live-sessions/${liveSessionId}/notes/status`),
+  cancelSessionNotes: (liveSessionId) =>
+    request("POST", `/live-sessions/${liveSessionId}/notes/cancel`),
   notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
   downloadSessionNotesPdf: async (liveSessionId) => {
     const res = await fetch(

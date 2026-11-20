@@ -1,9 +1,22 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import { api } from "./api.js";
-import { selectSupportedAudioRecordingMimeType } from "./liveClassroomUtils.mjs";
+import {
+  selectSupportedRecordingMimeType,
+  selectSupportedAudioRecordingMimeType,
+  computeAspectFitRect,
+  computePipRect,
+  computeRmsLevel,
+} from "./liveClassroomUtils.mjs";
 
 const CHUNK_TIMESLICE_MS = 10000;
 const AUDIO_LEVEL_INTERVAL_MS = 250;
+
+const RECORDING_WIDTH = Number(import.meta.env?.VITE_RECORDING_WIDTH) || 1280;
+const RECORDING_HEIGHT = Number(import.meta.env?.VITE_RECORDING_HEIGHT) || 720;
+const RECORDING_FPS = Number(import.meta.env?.VITE_RECORDING_FPS) || 15;
+const RECORDING_VIDEO_BPS = Number(import.meta.env?.VITE_RECORDING_VIDEO_BPS) || 800000;
+const RECORDING_AUDIO_BPS = 64000;
+const RECORDING_PIP = String(import.meta.env?.VITE_RECORDING_PIP ?? "true").toLowerCase() !== "false";
 
 function recordingExtension(mimeType) {
   const mime = String(mimeType || "").toLowerCase();
@@ -13,14 +26,21 @@ function recordingExtension(mimeType) {
 }
 
 /**
- * useRecording — records the classroom audio as a single mixed track.
+ * useRecording — records the classroom video (screen/camera/whiteboard) and audio (mic + tab)
+ * as a single synchronized video stream.
  *
- * Local microphone audio plus every remote/screen audio track are routed into
- * one AudioContext destination (`createMediaStreamSource` -> `createMediaStreamDestination`)
- * and the resulting stream is encoded with MediaRecorder.
+ * Video:
+ * - Hidden <canvas> compositor runs at RECORDING_WIDTH x RECORDING_HEIGHT @ RECORDING_FPS.
+ * - Dynamic layout switches seamlessly between Screen Share (+ Camera PiP), Camera, and Whiteboard
+ *   WITHOUT restarting MediaRecorder or dropping tracks.
+ * - Drift-compensated frame loop keeps encoding alive even when the tab is running in the background.
+ * - Fallback to audio-only if canvas.captureStream is unsupported or fails.
  *
- * Audio is uploaded in ~10 second chunks so a dropped tab loses at most one
- * chunk. The server concatenates the chunks during finalize and runs ffprobe.
+ * Audio:
+ * - Microphone + tab/screen audio mixed via AudioContext destination.
+ *
+ * Chunks:
+ * - 10-second slices uploaded via resumable endpoint. Stops uploading gracefully on 413 payload limit.
  */
 export function useRecording({
   liveSessionId,
@@ -30,12 +50,20 @@ export function useRecording({
   remoteAudioStreamRef,
   remoteScreenStreamRef,
   screenShareStreamRef,
+  sharedAudioCtxRef,
   onRecordingStateChange,
+  mainTab = "screen",
+  whiteboardRef,
 }) {
   const [isRecording, setIsRecording] = useState(false);
   const [recordingStatus, setRecordingStatus] = useState("idle");
   const [recordingDuration, setRecordingDuration] = useState(0);
   const [recordingError, setRecordingError] = useState(null);
+  const [recordingWarning, setRecordingWarning] = useState(null);
+  const [recordingMode, setRecordingMode] = useState("video_audio");
+  const [isTabHidden, setIsTabHidden] = useState(
+    typeof document !== "undefined" ? document.visibilityState === "hidden" : false
+  );
   const [recordedBlobUrl, setRecordedBlobUrl] = useState(null);
   const [audioLevels, setAudioLevels] = useState({ mic: 0, tab: 0 });
 
@@ -51,16 +79,27 @@ export function useRecording({
   const durationTimerRef = useRef(null);
   const audioSyncTimerRef = useRef(null);
   const audioLevelTimerRef = useRef(null);
+  const compositorTimerRef = useRef(null);
+
   const audioCtxRef = useRef(null);
   const audioDestRef = useRef(null);
   const audioSourcesRef = useRef(new Map());
   const combinedStreamRef = useRef(null);
+
+  // Hidden offscreen canvas & video elements
+  const canvasRef = useRef(null);
+  const cameraVideoRef = useRef(null);
+  const screenVideoRef = useRef(null);
+
+  const mainTabRef = useRef(mainTab);
+  mainTabRef.current = mainTab;
 
   const uploadIdRef = useRef(null);
   const chunkIndexRef = useRef(0);
   const chunkQueueRef = useRef(Promise.resolve());
   const chunkUploadErrorRef = useRef(null);
   const chunkMimeRef = useRef("");
+  const uploadStoppedRef = useRef(false);
 
   const setStatus = useCallback(
     (nextStatus) => {
@@ -73,6 +112,139 @@ export function useRecording({
     },
     [onRecordingStateChange]
   );
+
+  const syncVideoFeeds = useCallback(() => {
+    const cameraStream = localStreamRef?.current || remoteCameraStreamRef?.current;
+    const screenStream = screenShareStreamRef?.current || remoteScreenStreamRef?.current;
+
+    if (cameraVideoRef.current) {
+      const hasCamTracks = Boolean(cameraStream && cameraStream.getVideoTracks().length > 0);
+      if (hasCamTracks) {
+        if (cameraVideoRef.current.srcObject !== cameraStream) {
+          cameraVideoRef.current.srcObject = cameraStream;
+          cameraVideoRef.current.play().catch(() => {});
+        }
+      } else {
+        cameraVideoRef.current.srcObject = null;
+      }
+    }
+
+    if (screenVideoRef.current) {
+      const hasScreenTracks = Boolean(screenStream && screenStream.getVideoTracks().length > 0);
+      if (hasScreenTracks) {
+        if (screenVideoRef.current.srcObject !== screenStream) {
+          screenVideoRef.current.srcObject = screenStream;
+          screenVideoRef.current.play().catch(() => {});
+        }
+      } else {
+        screenVideoRef.current.srcObject = null;
+      }
+    }
+  }, [localStreamRef, remoteCameraStreamRef, screenShareStreamRef, remoteScreenStreamRef]);
+
+  const drawCompositorFrame = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) return;
+
+    const width = RECORDING_WIDTH;
+    const height = RECORDING_HEIGHT;
+
+    // Fill base canvas with dark branding tone
+    ctx.fillStyle = "#0f172a";
+    ctx.fillRect(0, 0, width, height);
+
+    const isWbTab = mainTabRef.current === "wb";
+    const wbCanvas = whiteboardRef?.current?.getCanvas?.();
+    const wbHasStrokes = Boolean(whiteboardRef?.current?.hasStrokes?.());
+
+    const screenVideo = screenVideoRef.current;
+    const screenStream = screenShareStreamRef?.current || remoteScreenStreamRef?.current;
+    const hasScreen = Boolean(
+      screenStream &&
+      screenStream.getVideoTracks().some((t) => t.readyState === "live") &&
+      screenVideo &&
+      screenVideo.readyState >= 2
+    );
+
+    const cameraVideo = cameraVideoRef.current;
+    const cameraStream = localStreamRef?.current || remoteCameraStreamRef?.current;
+    const hasCamera = Boolean(
+      cameraStream &&
+      cameraStream.getVideoTracks().some((t) => t.readyState === "live") &&
+      cameraVideo &&
+      cameraVideo.readyState >= 2
+    );
+
+    // Layout priority:
+    // 1. If whiteboard tab active and has strokes (or canvas is ready), draw whiteboard
+    // 2. Else if screen sharing is active, draw screen share (+ optional camera PiP)
+    // 3. Else if camera is active, draw camera letterboxed
+    // 4. Else draw SkillSphere branded "Class in progress" placeholder
+    if (isWbTab && wbCanvas && (wbHasStrokes || wbCanvas.width > 0)) {
+      const rect = computeAspectFitRect(wbCanvas.width || width, wbCanvas.height || height, 0, 0, width, height);
+      ctx.drawImage(wbCanvas, rect.x, rect.y, rect.width, rect.height);
+    } else if (hasScreen) {
+      const sw = screenVideo.videoWidth || width;
+      const sh = screenVideo.videoHeight || height;
+      const rect = computeAspectFitRect(sw, sh, 0, 0, width, height);
+      ctx.drawImage(screenVideo, rect.x, rect.y, rect.width, rect.height);
+
+      if (RECORDING_PIP && hasCamera) {
+        const pip = computePipRect(width, height, 280, 158, 20, "bottom-right");
+        ctx.save();
+        ctx.beginPath();
+        if (typeof ctx.roundRect === "function") {
+          ctx.roundRect(pip.x, pip.y, pip.width, pip.height, 8);
+        } else {
+          ctx.rect(pip.x, pip.y, pip.width, pip.height);
+        }
+        ctx.clip();
+        const cw = cameraVideo.videoWidth || 280;
+        const ch = cameraVideo.videoHeight || 158;
+        const cRect = computeAspectFitRect(cw, ch, pip.x, pip.y, pip.width, pip.height);
+        ctx.fillStyle = "#1e293b";
+        ctx.fillRect(pip.x, pip.y, pip.width, pip.height);
+        ctx.drawImage(cameraVideo, cRect.x, cRect.y, cRect.width, cRect.height);
+        ctx.restore();
+
+        ctx.strokeStyle = "#475569";
+        ctx.lineWidth = 2;
+        if (typeof ctx.roundRect === "function") {
+          ctx.beginPath();
+          ctx.roundRect(pip.x, pip.y, pip.width, pip.height, 8);
+          ctx.stroke();
+        } else {
+          ctx.strokeRect(pip.x, pip.y, pip.width, pip.height);
+        }
+      }
+    } else if (hasCamera) {
+      const cw = cameraVideo.videoWidth || width;
+      const ch = cameraVideo.videoHeight || height;
+      const rect = computeAspectFitRect(cw, ch, 0, 0, width, height);
+      ctx.drawImage(cameraVideo, rect.x, rect.y, rect.width, rect.height);
+    } else {
+      // Branded placeholder frame
+      ctx.fillStyle = "#1e293b";
+      ctx.fillRect(width * 0.2, height * 0.25, width * 0.6, height * 0.5);
+
+      ctx.fillStyle = "#6366f1";
+      ctx.beginPath();
+      ctx.arc(width / 2, height / 2 - 25, 34, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 24px Inter, system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("SkillSphere", width / 2, height / 2 + 35);
+
+      ctx.fillStyle = "#94a3b8";
+      ctx.font = "15px Inter, system-ui, sans-serif";
+      ctx.fillText("Class in progress • Recording active", width / 2, height / 2 + 65);
+    }
+  }, [whiteboardRef]);
 
   const teardownPipelines = useCallback(() => {
     if (durationTimerRef.current) {
@@ -87,6 +259,10 @@ export function useRecording({
       clearInterval(audioLevelTimerRef.current);
       audioLevelTimerRef.current = null;
     }
+    if (compositorTimerRef.current) {
+      clearInterval(compositorTimerRef.current);
+      compositorTimerRef.current = null;
+    }
     if (combinedStreamRef.current) {
       combinedStreamRef.current.getTracks().forEach((t) => {
         try { t.stop(); } catch {}
@@ -100,11 +276,19 @@ export function useRecording({
     audioSourcesRef.current.clear();
     audioDestRef.current = null;
     if (audioCtxRef.current) {
-      try { audioCtxRef.current.close(); } catch {}
+      if (sharedAudioCtxRef?.current !== audioCtxRef.current) {
+        try { audioCtxRef.current.close(); } catch {}
+      }
       audioCtxRef.current = null;
     }
+    if (cameraVideoRef.current) {
+      cameraVideoRef.current.srcObject = null;
+    }
+    if (screenVideoRef.current) {
+      screenVideoRef.current.srcObject = null;
+    }
     setAudioLevels({ mic: 0, tab: 0 });
-  }, []);
+  }, [sharedAudioCtxRef]);
 
   const readAudioLevel = useCallback(() => {
     if (audioSourcesRef.current.size === 0) return;
@@ -113,12 +297,7 @@ export function useRecording({
     audioSourcesRef.current.forEach((entry) => {
       try {
         entry.analyser.getByteTimeDomainData(entry.data);
-        let sum = 0;
-        for (let i = 0; i < entry.data.length; i += 1) {
-          const value = (entry.data[i] - 128) / 128;
-          sum += value * value;
-        }
-        const level = Math.min(1, Math.sqrt(sum / entry.data.length) * 4);
+        const level = computeRmsLevel(entry.data, 4);
         if (entry.kind === "mic") mic = Math.max(mic, level);
         else tab = Math.max(tab, level);
       } catch {}
@@ -181,10 +360,10 @@ export function useRecording({
   const enqueueChunk = useCallback(
     (blob) => {
       const uploadId = uploadIdRef.current;
-      if (!uploadId || !blob || blob.size === 0) return;
+      if (!uploadId || !blob || blob.size === 0 || uploadStoppedRef.current) return;
       const index = chunkIndexRef.current;
       chunkIndexRef.current += 1;
-      const mime = chunkMimeRef.current || blob.type || "audio/webm";
+      const mime = chunkMimeRef.current || blob.type || "video/webm";
       const ext = recordingExtension(mime);
       const fd = new FormData();
       fd.append("file", blob, `recording_chunk_${index}.${ext}`);
@@ -195,11 +374,17 @@ export function useRecording({
 
       chunkQueueRef.current = chunkQueueRef.current
         .then(async () => {
+          if (uploadStoppedRef.current) return;
           try {
             await api.uploadRecordingChunk(liveSessionId, fd, { keepalive: true });
           } catch (err) {
             chunkUploadErrorRef.current = err;
             console.warn("[Recording] chunk upload failed:", err);
+            const status = err?.status || err?.response?.status;
+            if (status === 413) {
+              uploadStoppedRef.current = true;
+              setRecordingWarning("Session recording reached the maximum size cap (1 GB). Further upload stopped to protect server limits, classroom continues.");
+            }
           }
         })
         .catch(() => {});
@@ -217,6 +402,7 @@ export function useRecording({
     }
 
     setRecordingError(null);
+    setRecordingWarning(null);
     pendingBlobRef.current = null;
     chunksRef.current = [];
     durationRef.current = 0;
@@ -225,6 +411,7 @@ export function useRecording({
     chunkIndexRef.current = 0;
     chunkQueueRef.current = Promise.resolve();
     chunkUploadErrorRef.current = null;
+    uploadStoppedRef.current = false;
 
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -233,7 +420,11 @@ export function useRecording({
         return false;
       }
 
-      const audioCtx = new AudioCtx();
+      let audioCtx = sharedAudioCtxRef?.current;
+      if (!audioCtx || audioCtx.state === "closed") {
+        audioCtx = new AudioCtx();
+        if (sharedAudioCtxRef) sharedAudioCtxRef.current = audioCtx;
+      }
       if (audioCtx.state === "suspended") {
         try { await audioCtx.resume(); } catch {}
       }
@@ -259,21 +450,87 @@ export function useRecording({
         return false;
       }
 
-      const combinedStream = new MediaStream(audioTracks);
+      // Initialize hidden canvas & video elements if not present
+      if (!canvasRef.current && typeof document !== "undefined") {
+        const c = document.createElement("canvas");
+        c.width = RECORDING_WIDTH;
+        c.height = RECORDING_HEIGHT;
+        canvasRef.current = c;
+      }
+      if (!cameraVideoRef.current && typeof document !== "undefined") {
+        const v = document.createElement("video");
+        v.muted = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        cameraVideoRef.current = v;
+      }
+      if (!screenVideoRef.current && typeof document !== "undefined") {
+        const v = document.createElement("video");
+        v.muted = true;
+        v.playsInline = true;
+        v.autoplay = true;
+        screenVideoRef.current = v;
+      }
+
+      syncVideoFeeds();
+
+      // Start drift-compensated compositor frame loop
+      drawCompositorFrame();
+      const intervalMs = Math.round(1000 / RECORDING_FPS);
+      compositorTimerRef.current = setInterval(() => {
+        drawCompositorFrame();
+      }, intervalMs);
+
+      // Attempt to capture video track from canvas
+      let videoTrack = null;
+      let activeMode = "video_audio";
+      const canvas = canvasRef.current;
+      if (canvas && typeof canvas.captureStream === "function") {
+        try {
+          const canvasStream = canvas.captureStream(RECORDING_FPS);
+          videoTrack = canvasStream?.getVideoTracks?.()[0] || null;
+        } catch (err) {
+          console.warn("[Recording] canvas.captureStream failed:", err);
+        }
+      }
+
+      const tracksToRecord = [];
+      if (videoTrack) {
+        tracksToRecord.push(videoTrack);
+        tracksToRecord.push(...audioTracks);
+        activeMode = "video_audio";
+      } else {
+        // Fallback to audio only
+        tracksToRecord.push(...audioTracks);
+        activeMode = "audio_fallback";
+        setRecordingWarning("Video compositing is not supported in this browser; recording audio only.");
+      }
+      setRecordingMode(activeMode);
+
+      const combinedStream = new MediaStream(tracksToRecord);
       combinedStreamRef.current = combinedStream;
 
-      const mimeType = selectSupportedAudioRecordingMimeType();
-      chunkMimeRef.current = mimeType || "audio/webm";
+      const mimeType = activeMode === "video_audio"
+        ? selectSupportedRecordingMimeType()
+        : selectSupportedAudioRecordingMimeType();
+
+      chunkMimeRef.current = mimeType || (activeMode === "video_audio" ? "video/webm" : "audio/webm");
+
       let mr;
+      const mrOptions = {
+        mimeType: mimeType || undefined,
+        audioBitsPerSecond: RECORDING_AUDIO_BPS,
+      };
+      if (activeMode === "video_audio") {
+        mrOptions.videoBitsPerSecond = RECORDING_VIDEO_BPS;
+      }
+
       try {
-        mr = new MediaRecorder(combinedStream, {
-          mimeType: mimeType || undefined,
-          audioBitsPerSecond: 96000,
-        });
+        mr = new MediaRecorder(combinedStream, mrOptions);
       } catch (err) {
-        console.warn("[Recording] Preferred audio mime unsupported, using default:", err);
+        console.warn("[Recording] Preferred MIME unsupported, falling back to default MediaRecorder:", err);
         mr = new MediaRecorder(combinedStream);
-        chunkMimeRef.current = mr.mimeType || combinedStream.getAudioTracks()[0]?.type || "audio/webm";
+        chunkMimeRef.current = mr.mimeType || (activeMode === "video_audio" ? "video/webm" : "audio/webm");
       }
 
       uploadIdRef.current = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -295,8 +552,10 @@ export function useRecording({
         console.log(
           "[Recording] MediaRecorder started:",
           mr.mimeType || mimeType || "default",
-          "audio tracks:",
-          audioTracks.length
+          "tracks:",
+          tracksToRecord.length,
+          "mode:",
+          activeMode
         );
       };
 
@@ -304,13 +563,11 @@ export function useRecording({
       mediaRecorderRef.current = mr;
       startedAtRef.current = Date.now();
       setStatus("recording");
-      console.log(
-        "[Recording] capture started (mime=%s, tracks=%d)",
-        mimeType || "default",
-        audioTracks.length
-      );
 
-      audioSyncTimerRef.current = setInterval(syncAudioTracks, 1000);
+      audioSyncTimerRef.current = setInterval(() => {
+        syncAudioTracks();
+        syncVideoFeeds();
+      }, 1000);
       audioLevelTimerRef.current = setInterval(readAudioLevel, AUDIO_LEVEL_INTERVAL_MS);
       durationTimerRef.current = setInterval(() => {
         if (!startedAtRef.current) return;
@@ -327,7 +584,17 @@ export function useRecording({
       setStatus("error");
       return false;
     }
-  }, [isTeacher, syncAudioTracks, teardownPipelines, setStatus, enqueueChunk, readAudioLevel]);
+  }, [
+    isTeacher,
+    syncAudioTracks,
+    syncVideoFeeds,
+    drawCompositorFrame,
+    teardownPipelines,
+    setStatus,
+    enqueueChunk,
+    readAudioLevel,
+    sharedAudioCtxRef,
+  ]);
 
   const stopRecording = useCallback(() => {
     if (stopPromiseRef.current) return stopPromiseRef.current;
@@ -338,7 +605,9 @@ export function useRecording({
         teardownPipelines();
         mediaRecorderRef.current = null;
         if (chunksRef.current.length > 0 && !pendingBlobRef.current) {
-          pendingBlobRef.current = new Blob(chunksRef.current, { type: chunkMimeRef.current || "audio/webm" });
+          pendingBlobRef.current = new Blob(chunksRef.current, {
+            type: chunkMimeRef.current || (recordingMode === "video_audio" ? "video/webm" : "audio/webm"),
+          });
         }
         if (statusRef.current === "recording") setStatus("idle");
         stopPromiseRef.current = null;
@@ -360,7 +629,7 @@ export function useRecording({
         mr.removeEventListener("stop", finalize);
         clearTimeout(timeoutId);
 
-        const mime = mr.mimeType || chunkMimeRef.current || selectSupportedAudioRecordingMimeType() || "audio/webm";
+        const mime = mr.mimeType || chunkMimeRef.current || (recordingMode === "video_audio" ? "video/webm" : "audio/webm");
         const blob = chunksRef.current.length > 0
           ? new Blob(chunksRef.current, { type: mime })
           : pendingBlobRef.current;
@@ -395,13 +664,13 @@ export function useRecording({
 
     stopPromiseRef.current = promise;
     return promise;
-  }, [teardownPipelines, setStatus]);
+  }, [teardownPipelines, setStatus, recordingMode]);
 
   const uploadRecording = useCallback(
     async (shareWithStudent = true, options = {}) => {
       let blob = pendingBlobRef.current;
       if (!blob && chunksRef.current.length > 0) {
-        const mime = chunkMimeRef.current || selectSupportedAudioRecordingMimeType() || "audio/webm";
+        const mime = chunkMimeRef.current || (recordingMode === "video_audio" ? "video/webm" : "audio/webm");
         blob = new Blob(chunksRef.current, { type: mime });
       }
       if (!blob || blob.size < 500) {
@@ -423,6 +692,7 @@ export function useRecording({
         chunkIndexRef.current = 0;
         chunkUploadErrorRef.current = null;
         chunkQueueRef.current = Promise.resolve();
+        uploadStoppedRef.current = false;
         if (blobUrlRef.current) {
           URL.revokeObjectURL(blobUrlRef.current);
           blobUrlRef.current = null;
@@ -447,34 +717,39 @@ export function useRecording({
       };
 
       try {
-        await chunkQueueRef.current.catch(() => {});
+        await Promise.race([
+          chunkQueueRef.current,
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Chunk queue flush timed out")), 15000)),
+        ]).catch((err) => {
+          console.warn("[Recording] chunk queue flush error (continuing finalize):", err);
+        });
+
         let result = null;
-
-        if (uploadId && !chunkUploadErrorRef.current) {
-          const fd = new FormData();
-          fd.append("upload_id", uploadId);
-          fd.append("duration_seconds", String(duration));
-          fd.append("share_with_student", String(Boolean(shareWithStudent)));
+        if (uploadId && chunkIndexRef.current > 0) {
           try {
+            const fd = new FormData();
+            fd.append("upload_id", uploadId);
+            fd.append("duration_seconds", String(duration));
+            fd.append("share_with_student", String(Boolean(shareWithStudent)));
+            if (uploadStoppedRef.current) {
+              fd.append("partial", "true");
+            }
+            console.log(
+              "[Recording] finalizing chunked recording: session=%s upload_id=%s chunks=%d duration=%ss",
+              liveSessionId,
+              uploadId,
+              chunkIndexRef.current,
+              duration
+            );
             result = await api.finalizeRecording(liveSessionId, fd, options);
-          } catch (err) {
-            console.warn("[Recording] chunk finalize failed; falling back to full upload:", err);
-            chunkUploadErrorRef.current = err;
+          } catch (finalizeErr) {
+            console.warn("[Recording] finalize failed, falling back to full upload:", finalizeErr);
+            result = await uploadLegacy();
           }
-        }
-
-        if (!result || result?.has_recording === false) {
+        } else {
           result = await uploadLegacy();
         }
-        if (!result?.has_recording) {
-          throw new Error("The server did not confirm the recording.");
-        }
 
-        console.log(
-          "[Recording] upload complete: has_recording=%s duration=%s",
-          result?.has_recording,
-          result?.recording_duration_seconds
-        );
         clearPending();
         setRecordingError(null);
         setStatus("saved");
@@ -490,7 +765,7 @@ export function useRecording({
         return null;
       }
     },
-    [liveSessionId, setStatus]
+    [liveSessionId, setStatus, recordingMode]
   );
 
   useEffect(() => {
@@ -499,7 +774,9 @@ export function useRecording({
       try { mediaRecorderRef.current?.requestData?.(); } catch {}
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState === "hidden") flush();
+      const hidden = document.visibilityState === "hidden";
+      setIsTabHidden(hidden);
+      if (hidden) flush();
     };
     window.addEventListener("pagehide", flush);
     document.addEventListener("visibilitychange", onVisibilityChange);
@@ -528,11 +805,15 @@ export function useRecording({
     recordingStatus,
     recordingDuration,
     recordingError,
+    recordingWarning,
+    recordingMode,
+    isTabHidden,
     recordedBlobUrl,
     audioLevels,
     startRecording,
     stopRecording,
     uploadRecording,
     clearRecordingError: () => setRecordingError(null),
+    clearRecordingWarning: () => setRecordingWarning(null),
   };
 }

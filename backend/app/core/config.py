@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     # auto -> Gemini (if GEMINI_API_KEY is valid) -> Ollama -> deterministic.
     notes_llm_provider: str = "auto"
     notes_job_timeout_seconds: int = 900
+    notes_job_deadline_seconds: int = 90
+    notes_worker_poll_seconds: float = 2.0
+    notes_job_heartbeat_seconds: int = 15
+    notes_queued_stale_seconds: int = 120
+    notes_gemini_max_retries: int = 2
     notes_stuck_minutes: int = 30
     notes_stale_live_minutes: int = 180
     notes_max_timeline_items: int = 800
@@ -41,7 +46,8 @@ class Settings(BaseSettings):
     # (e.g. llama3.2:3b) for better quality without touching code.
     ollama_base_url: str = "http://localhost:11434"
     ollama_notes_model: str = "llama3.2:3b"
-    ollama_timeout_seconds: int = 240
+    ollama_timeout_seconds: int = 60
+    ollama_connect_timeout_seconds: float = 5.0
     ollama_num_ctx: int = 4096
     ollama_num_predict: int = 512
     ollama_num_thread: int = 0
@@ -60,8 +66,42 @@ class Settings(BaseSettings):
     #   pytesseract -> force pytesseract (needs the Tesseract binary on PATH)
     ocr_engine: str = "auto"
     ocr_languages: str = "en"
-    notes_max_ocr_frames: int = 120
+    notes_max_ocr_frames: int = 12
     notes_ocr_max_px: int = 1280
+    notes_quick_first: bool = True
+    gemini_concurrency: int = 3
+
+    # Per-stage pipeline timeouts (seconds)
+    notes_extract_timeout_seconds: int = 120
+    notes_transcribe_timeout_seconds: int = 180
+    notes_ocr_timeout_seconds: int = 120
+    notes_llm_timeout_seconds: int = 60
+    notes_pdf_timeout_seconds: int = 60
+
+    # 90-second Hard Deadline and Stage Budgets
+    notes_budget_finalize: int = 5
+    notes_budget_transcribe: int = 25
+    notes_budget_ocr: int = 20
+    notes_budget_llm: int = 25
+    notes_budget_render: int = 5
+    notes_ollama_min_seconds: int = 60
+    notes_stale_days: int = 7
+    notes_upgrade_in_background: bool = False
+
+    # Visual Slide & Whiteboard Notes Pipeline (Audio-Free, Gemini-Only)
+    notes_use_audio: bool = False
+    notes_use_local_llm: bool = False
+    notes_ocr_fallback: bool = True
+    notes_extract_provider: str = "auto"  # auto | gemini | ocr
+    notes_frames_per_call: int = 6
+    notes_gemini_concurrency: int = 3
+    notes_max_frames: int = 40
+    notes_include_chat: bool = True
+    notes_pdf_min_pages: int = 3
+    notes_pdf_max_pages: int = 8
+    notes_pdf_max_images: int = 0
+    notes_pdf_engine: str = "reportlab"  # reportlab | fpdf
+    notes_relevance_threshold: float = 0.25
 
     # OAuth (Google / Facebook) — fill in from the developer consoles.
     # Leave empty to keep the social-login buttons disabled (graceful error).
@@ -116,10 +156,13 @@ class Settings(BaseSettings):
     teacher_disconnect_grace_seconds: int = 60
 
     # Live classroom capture pipeline (Phase 2).
-    snapshot_interval_seconds: int = 15
-    max_snapshots_per_session: int = 400
+    snapshot_interval_seconds: int = 10
+    snapshot_skip_unchanged: bool = True
+    max_snapshots_per_session: int = 600
     max_snapshot_file_bytes: int = 5 * 1024 * 1024
-    recording_chunk_max_bytes: int = 8 * 1024 * 1024
+    recording_chunk_max_bytes: int = 20 * 1024 * 1024
+    recording_max_bytes: int = 1024 * 1024 * 1024
+    recording_retention_days: int = 0
     ffmpeg_timeout_seconds: int = 120
     ffprobe_timeout_seconds: int = 20
 

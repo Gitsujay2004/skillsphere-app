@@ -15,6 +15,7 @@ from app.services.matching import (
     invalidate_matches_cache,
     invalidate_matches_for_candidate,
 )
+from app.services.resume_analysis import current_analysis_for_user
 from app.core.security import (
     hash_password,
     verify_password,
@@ -609,7 +610,10 @@ async def get_profile(user: User = Depends(get_current_user)):
         "skills_teaching": [_serialize_skill(s) for s in user.skills_teaching],
         "skills_learning": user.skills_learning,
         "resume_url": user.resume_url,
-        "resume_analysis": user.resume_analysis,
+        "resume_id": user.resume_id,
+        "resume_filename": user.resume_filename,
+        "resume_content_hash": user.resume_content_hash,
+        "resume_analysis": current_analysis_for_user(user),
         "resume_analysis_updated_at": user.resume_analysis_updated_at.isoformat() if user.resume_analysis_updated_at else None,
         "settings": {
             "show_email": user.settings.show_email,

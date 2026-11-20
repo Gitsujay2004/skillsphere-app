@@ -14,6 +14,12 @@ import {
   isScreenShareSupported,
   clampZoom,
   stepZoom,
+  computeRmsLevel,
+  mapMediaErrorToMessage,
+  hasAudioSender,
+  mergeRemoteStreams,
+  buildMediaConstraints,
+  acquireMediaStream,
 } from "./liveClassroomUtils.mjs";
 
 test("classifyRemoteTrack distinguishes screen share vs camera deterministically even without camera video", () => {
@@ -186,3 +192,175 @@ test("buildIceServers honors a custom STUN URL", () => {
     iceServers: [{ urls: "stun:stun.example.com:3478" }],
   });
 });
+
+test("computeRmsLevel computes normalized audio levels from byte time-domain data", () => {
+  assert.equal(computeRmsLevel(null), 0);
+  assert.equal(computeRmsLevel(new Uint8Array([])), 0);
+
+  // Digital silence: all 128 (DC offset midpoint) -> RMS is 0
+  const silence = new Uint8Array(256).fill(128);
+  assert.equal(computeRmsLevel(silence), 0);
+
+  // Quiet speech: values oscillating slightly around 128 (e.g. 124 to 132)
+  const quiet = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    quiet[i] = i % 2 === 0 ? 124 : 132;
+  }
+  const quietLevel = computeRmsLevel(quiet);
+  assert.ok(quietLevel > 0 && quietLevel < 0.2, `Expected quiet level ~0.12, got ${quietLevel}`);
+
+  // Full-scale loud square wave (0 and 255 alternating) -> clamped to 1.0
+  const loud = new Uint8Array(256);
+  for (let i = 0; i < 256; i++) {
+    loud[i] = i % 2 === 0 ? 0 : 255;
+  }
+  assert.equal(computeRmsLevel(loud), 1.0);
+});
+
+test("mapMediaErrorToMessage provides actionable diagnostics for common browser/OS issues", () => {
+  assert.ok(mapMediaErrorToMessage(new DOMException("Permission denied", "NotAllowedError")).includes("denied"));
+  assert.ok(mapMediaErrorToMessage(new DOMException("No device", "NotFoundError")).includes("detected"));
+  assert.ok(mapMediaErrorToMessage(new DOMException("Busy", "NotReadableError")).includes("in use by another application"));
+  assert.ok(mapMediaErrorToMessage(new DOMException("Bad settings", "OverconstrainedError")).includes("settings"));
+  assert.ok(mapMediaErrorToMessage(new Error("Generic mic failure")).includes("Generic mic failure"));
+  assert.equal(mapMediaErrorToMessage(null), "Unknown media error.");
+});
+
+test("hasAudioSender checks for active audio sender on peer connection", () => {
+  assert.equal(hasAudioSender(null), false);
+  assert.equal(hasAudioSender({}), false);
+
+  const pcNoSenders = { getSenders: () => [] };
+  assert.equal(hasAudioSender(pcNoSenders), false);
+
+  const pcVideoOnly = {
+    getSenders: () => [{ track: { kind: "video", readyState: "live" } }],
+  };
+  assert.equal(hasAudioSender(pcVideoOnly), false);
+
+  const pcAudioEnded = {
+    getSenders: () => [{ track: { kind: "audio", readyState: "ended" } }],
+  };
+  assert.equal(hasAudioSender(pcAudioEnded), false);
+
+  const pcAudioLive = {
+    getSenders: () => [
+      { track: { kind: "video", readyState: "live" } },
+      { track: { kind: "audio", readyState: "live" } },
+    ],
+  };
+  assert.equal(hasAudioSender(pcAudioLive), true);
+});
+
+test("mergeRemoteStreams safely appends tracks without duplicate IDs", () => {
+  assert.equal(mergeRemoteStreams(null, null), false);
+
+  const audioTracks = [];
+  const videoTracks = [];
+  const mockStream = {
+    getAudioTracks: () => audioTracks,
+    getVideoTracks: () => videoTracks,
+    addTrack: (track) => {
+      if (track.kind === "audio") audioTracks.push(track);
+      else videoTracks.push(track);
+    },
+  };
+
+  const t1 = { id: "a1", kind: "audio" };
+  assert.equal(mergeRemoteStreams(mockStream, t1), true);
+  assert.equal(audioTracks.length, 1);
+
+  // Attempting to re-add same track ID returns false
+  assert.equal(mergeRemoteStreams(mockStream, t1), false);
+  assert.equal(audioTracks.length, 1);
+
+  const v1 = { id: "v1", kind: "video" };
+  assert.equal(mergeRemoteStreams(mockStream, v1), true);
+  assert.equal(videoTracks.length, 1);
+});
+
+test("buildMediaConstraints creates proper audio processing and device constraints", () => {
+  const full = buildMediaConstraints({ audioDeviceId: "mic-123", videoDeviceId: "cam-456" });
+  assert.equal(full.audio.echoCancellation, true);
+  assert.equal(full.audio.noiseSuppression, true);
+  assert.equal(full.audio.autoGainControl, true);
+  assert.deepEqual(full.audio.deviceId, { exact: "mic-123" });
+  assert.deepEqual(full.video.deviceId, { exact: "cam-456" });
+
+  const audioOnly = buildMediaConstraints({ audioOnly: true });
+  assert.equal(audioOnly.video, false);
+  assert.equal(audioOnly.audio.echoCancellation, true);
+
+  const videoOnly = buildMediaConstraints({ videoOnly: true });
+  assert.equal(videoOnly.audio, false);
+  assert.deepEqual(videoOnly.video.width, { ideal: 640 });
+});
+
+test("acquireMediaStream handles multi-stage fallbacks seamlessly", async () => {
+  // Test unsupported environment
+  const unsupp = await acquireMediaStream({ mediaDevices: null });
+  assert.equal(unsupp.stage, "unsupported");
+  assert.equal(unsupp.stream, null);
+
+  // Test full success
+  const mockAudioTrack = { id: "a1", kind: "audio" };
+  const mockVideoTrack = { id: "v1", kind: "video" };
+  const mockStream = {
+    getAudioTracks: () => [mockAudioTrack],
+    getVideoTracks: () => [mockVideoTrack],
+  };
+
+  const successMediaDevices = {
+    getUserMedia: async () => mockStream,
+  };
+  const resSuccess = await acquireMediaStream({ mediaDevices: successMediaDevices });
+  assert.equal(resSuccess.stage, "full");
+  assert.equal(resSuccess.audioTrack, mockAudioTrack);
+  assert.equal(resSuccess.videoTrack, mockVideoTrack);
+
+  // Test camera failure falling back to audio-only
+  const fallbackMediaDevices = {
+    getUserMedia: async (constraints) => {
+      if (constraints.video) {
+        const err = new Error("Device not found");
+        err.name = "NotFoundError";
+        throw err;
+      }
+      return {
+        getAudioTracks: () => [mockAudioTrack],
+        getVideoTracks: () => [],
+      };
+    },
+  };
+  const resFallback = await acquireMediaStream({ mediaDevices: fallbackMediaDevices });
+  assert.equal(resFallback.stage, "audio-only");
+  assert.equal(resFallback.audioTrack, mockAudioTrack);
+  assert.equal(resFallback.videoTrack, null);
+  assert.ok(resFallback.warning.includes("No camera detected"));
+
+  // Test audio contention (NotReadableError) falling back to video-only
+  const contentionMediaDevices = {
+    getUserMedia: async (constraints) => {
+      if (constraints.audio && constraints.video) {
+        const err = new Error("Could not start audio source");
+        err.name = "NotReadableError";
+        throw err;
+      }
+      if (constraints.audio) {
+        const err = new Error("Microphone in use");
+        err.name = "NotReadableError";
+        throw err;
+      }
+      return {
+        getAudioTracks: () => [],
+        getVideoTracks: () => [mockVideoTrack],
+      };
+    },
+  };
+  const resContention = await acquireMediaStream({ mediaDevices: contentionMediaDevices });
+  assert.equal(resContention.stage, "video-only");
+  assert.equal(resContention.videoTrack, mockVideoTrack);
+  assert.equal(resContention.audioTrack, null);
+  assert.ok(resContention.warning.includes("ChatGPT"));
+});
+

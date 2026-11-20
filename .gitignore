@@ -29,3 +29,7 @@ yarn-error.log*
 # OS / editor artifacts
 .DS_Store
 Thumbs.db
+
+# Script archive dumps
+_archive/
+**/_archive/

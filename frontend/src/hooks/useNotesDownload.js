@@ -14,7 +14,10 @@ export function useNotesDownload(liveSessionId, { enabled = true, skill = "" } =
   const [statusData, setStatusData] = useState(null);
   const [downloading, setDownloading] = useState(false);
   const [retrying, setRetrying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState(null);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
+  const startTimeRef = useRef(null);
   const mountedRef = useRef(true);
 
   const refreshStatus = useCallback(async () => {
@@ -43,6 +46,24 @@ export function useNotesDownload(liveSessionId, { enabled = true, skill = "" } =
     if (!enabled || !liveSessionId) return;
     refreshStatus();
   }, [enabled, liveSessionId, refreshStatus]);
+
+  useEffect(() => {
+    const isWorking = statusData?.status === "queued" || statusData?.status === "processing";
+    if (isWorking) {
+      if (!startTimeRef.current) {
+        startTimeRef.current = Date.now();
+      }
+      const interval = setInterval(() => {
+        if (startTimeRef.current && mountedRef.current) {
+          setElapsedSeconds(Math.floor((Date.now() - startTimeRef.current) / 1000));
+        }
+      }, 1000);
+      return () => clearInterval(interval);
+    } else {
+      startTimeRef.current = null;
+      setElapsedSeconds(0);
+    }
+  }, [statusData?.status]);
 
   useEffect(() => {
     if (!enabled || !liveSessionId || !shouldPollNotes(statusData)) return undefined;
@@ -76,7 +97,7 @@ export function useNotesDownload(liveSessionId, { enabled = true, skill = "" } =
     setRetrying(true);
     setError(null);
     try {
-      const data = await api.generateSessionNotes(liveSessionId);
+      const data = await api.generateSessionNotes(liveSessionId, true);
       if (mountedRef.current) setStatusData(data);
       return true;
     } catch (err) {
@@ -87,9 +108,25 @@ export function useNotesDownload(liveSessionId, { enabled = true, skill = "" } =
     }
   }, [liveSessionId, retrying]);
 
+  const cancel = useCallback(async () => {
+    if (!liveSessionId || cancelling) return false;
+    setCancelling(true);
+    setError(null);
+    try {
+      await api.cancelSessionNotes(liveSessionId);
+      await refreshStatus();
+      return true;
+    } catch (err) {
+      if (mountedRef.current) setError(err);
+      return false;
+    } finally {
+      if (mountedRef.current) setCancelling(false);
+    }
+  }, [liveSessionId, cancelling, refreshStatus]);
+
   const buttonState = useMemo(
-    () => getNotesButtonState(statusData || { status: "not_started" }, downloading || retrying),
-    [statusData, downloading, retrying]
+    () => getNotesButtonState(statusData || { status: "not_started" }, downloading || retrying, elapsedSeconds),
+    [statusData, downloading, retrying, elapsedSeconds]
   );
 
   return {
@@ -98,10 +135,13 @@ export function useNotesDownload(liveSessionId, { enabled = true, skill = "" } =
     buttonState,
     downloading,
     retrying,
+    cancelling,
+    elapsedSeconds,
     error,
     errorMessage: error ? notesErrorMessage(error) : "",
     refreshStatus,
     download,
     retry,
+    cancel,
   };
 }

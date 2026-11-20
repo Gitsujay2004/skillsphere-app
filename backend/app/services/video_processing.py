@@ -1,4 +1,5 @@
 import os
+import sys
 import re
 import json
 import tempfile
@@ -121,6 +122,11 @@ def _guess_extension(filename: Optional[str], content_type: Optional[str]) -> st
         if ct.startswith("video/webm") or ct.startswith("audio/webm"):
             return ".webm"
     return ".webm"
+
+
+_venv_bin = os.path.dirname(sys.executable)
+if _venv_bin and _venv_bin not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = _venv_bin + os.pathsep + os.environ.get("PATH", "")
 
 
 def _find_ffmpeg() -> str:
@@ -267,8 +273,29 @@ def _probe_summary(metadata: dict) -> dict:
     streams = metadata.get("streams") if isinstance(metadata, dict) else None
     streams = streams if isinstance(streams, list) else []
     audio_streams = [s for s in streams if isinstance(s, dict) and s.get("codec_type") == "audio"]
-    duration = None
+    video_streams = [s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"]
+    has_audio = bool(audio_streams)
+    has_video = bool(video_streams)
+
+    width = None
+    height = None
+    if video_streams:
+        v0 = video_streams[0]
+        try:
+            width = int(v0.get("width")) if v0.get("width") is not None else None
+            height = int(v0.get("height")) if v0.get("height") is not None else None
+        except (TypeError, ValueError):
+            pass
+
+    size_bytes = None
     fmt = metadata.get("format") if isinstance(metadata, dict) else None
+    if isinstance(fmt, dict):
+        try:
+            size_bytes = int(fmt.get("size")) if fmt.get("size") is not None else None
+        except (TypeError, ValueError):
+            pass
+
+    duration = None
     if isinstance(fmt, dict):
         try:
             duration = float(fmt.get("duration"))
@@ -284,7 +311,11 @@ def _probe_summary(metadata: dict) -> dict:
                 continue
             duration = max(duration or 0.0, stream_duration)
     return {
-        "has_audio": bool(audio_streams),
+        "has_audio": has_audio,
+        "has_video": has_video,
+        "width": width,
+        "height": height,
+        "size_bytes": size_bytes,
         "duration_seconds": duration,
         "streams": [
             {
@@ -301,10 +332,19 @@ def _probe_summary(metadata: dict) -> dict:
 
 async def _probe_recording_path(path: str) -> dict:
     summary = _probe_summary(await _run_ffprobe(path))
+    if summary.get("size_bytes") is None and os.path.exists(path):
+        try:
+            summary["size_bytes"] = os.path.getsize(path)
+        except Exception:
+            pass
     logger.info(
-        "Recording probe: duration=%ss has_audio=%s streams=%s",
+        "Recording probe: duration=%ss has_video=%s (%sx%s) has_audio=%s size=%s bytes streams=%s",
         summary.get("duration_seconds"),
+        summary.get("has_video"),
+        summary.get("width"),
+        summary.get("height"),
         summary.get("has_audio"),
+        summary.get("size_bytes"),
         summary.get("streams"),
     )
     return summary
@@ -316,16 +356,28 @@ async def _finalize_existing_recording(ls: LiveSession, *, partial: bool) -> dic
         return {
             "recording_file_id": None,
             "recording_duration_seconds": ls.recording_duration_seconds,
+            "recording_has_video": getattr(ls, "recording_has_video", None),
             "recording_has_audio": ls.recording_has_audio,
+            "recording_width": getattr(ls, "recording_width", None),
+            "recording_height": getattr(ls, "recording_height", None),
+            "recording_size_bytes": getattr(ls, "recording_size_bytes", None),
             "recording_is_partial": bool(getattr(ls, "recording_is_partial", False)),
         }
 
-    if ls.recording_has_audio is None:
+    if (
+        ls.recording_has_audio is None
+        or getattr(ls, "recording_has_video", None) is None
+        or getattr(ls, "recording_size_bytes", None) is None
+    ):
         path = None
         try:
             path = await download_recording_to_temp(str(ls.id))
             summary = await _probe_recording_path(path)
+            ls.recording_has_video = bool(summary.get("has_video"))
             ls.recording_has_audio = bool(summary.get("has_audio"))
+            ls.recording_width = summary.get("width")
+            ls.recording_height = summary.get("height")
+            ls.recording_size_bytes = summary.get("size_bytes")
             probed_duration = summary.get("duration_seconds")
             if probed_duration is not None:
                 ls.recording_duration_seconds = max(0, int(round(probed_duration)))
@@ -343,9 +395,66 @@ async def _finalize_existing_recording(ls: LiveSession, *, partial: bool) -> dic
     return {
         "recording_file_id": ls.recording_file_id,
         "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_video": ls.recording_has_video,
         "recording_has_audio": ls.recording_has_audio,
+        "recording_width": ls.recording_width,
+        "recording_height": ls.recording_height,
+        "recording_size_bytes": ls.recording_size_bytes,
         "recording_is_partial": ls.recording_is_partial,
     }
+
+
+async def _remux_seekable(input_path: str, output_path: str) -> bool:
+    """Remux video container using ffmpeg -c copy with no re-encoding.
+
+    This adds cue points / seek index to WebM files produced by browser MediaRecorder.
+    """
+    try:
+        ffmpeg_path = _find_ffmpeg()
+    except FFmpegNotFoundError:
+        logger.warning("FFmpeg not found; skipping seekable remux")
+        return False
+
+    cmd = [
+        ffmpeg_path,
+        "-y",
+        "-i",
+        input_path,
+        "-c",
+        "copy",
+        output_path,
+    ]
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(),
+                timeout=max(10, int(getattr(settings, "ffmpeg_timeout_seconds", 120) or 120)),
+            )
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except Exception:
+                pass
+            await process.communicate()
+            logger.warning("FFmpeg seekable remux timed out")
+            return False
+
+        if process.returncode != 0:
+            err_msg = (stderr or b"").decode("utf-8", errors="replace").strip()
+            logger.warning("FFmpeg seekable remux failed (code %d): %s", process.returncode, err_msg[-300:])
+            return False
+
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return True
+        return False
+    except Exception as exc:
+        logger.warning("FFmpeg seekable remux encountered error: %s", exc)
+        return False
 
 
 async def finalize_recording(
@@ -408,77 +517,116 @@ async def finalize_recording(
     ext = _guess_extension(None, content_type)
     filename = f"recording_{ls.id}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}{ext}"
 
-    open_upload = getattr(bucket, "open_upload_stream", None)
-    if not callable(open_upload):
-        raise VideoProcessingError("GridFS bucket does not support chunk concatenation.")
-
-    grid_in = await open_upload(
-        filename,
-        metadata={
-            "contentType": content_type,
-            "session_id": str(ls.id),
-            "kind": "recording",
-            "upload_id": upload_id,
-        },
-    )
+    raw_fd, raw_path = tempfile.mkstemp(suffix=ext, prefix="raw_concat_")
+    seekable_path = None
     try:
-        for doc in ordered:
-            stream = await bucket.open_download_stream(doc["_id"])
-            try:
+        os.close(raw_fd)
+        with open(raw_path, "wb") as out_f:
+            for doc in ordered:
+                stream = await bucket.open_download_stream(doc["_id"])
+                try:
+                    while True:
+                        data = await stream.read(256 * 1024)
+                        if not data:
+                            break
+                        out_f.write(data)
+                finally:
+                    close = getattr(stream, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+
+        # Attempt seekable remux with ffmpeg -c copy
+        seekable_fd, seekable_path = tempfile.mkstemp(suffix=ext, prefix="seekable_rec_")
+        os.close(seekable_fd)
+        remux_ok = await _remux_seekable(raw_path, seekable_path)
+        final_path = seekable_path if remux_ok else raw_path
+        if remux_ok:
+            logger.info("Session %s: seekable remux succeeded", ls.id)
+        else:
+            logger.info("Session %s: using raw concatenated recording (remux skipped or fallback)", ls.id)
+
+        # Probe final recording before uploading
+        summary = {}
+        try:
+            summary = await _probe_recording_path(final_path)
+        except Exception as exc:
+            logger.warning("Session %s: recording probe failed: %s", ls.id, exc)
+
+        open_upload = getattr(bucket, "open_upload_stream", None)
+        if not callable(open_upload):
+            raise VideoProcessingError("GridFS bucket does not support chunk concatenation.")
+
+        grid_in = await open_upload(
+            filename,
+            metadata={
+                "contentType": content_type,
+                "session_id": str(ls.id),
+                "kind": "recording",
+                "upload_id": upload_id,
+            },
+        )
+        try:
+            with open(final_path, "rb") as in_f:
                 while True:
-                    data = await stream.read(256 * 1024)
+                    data = in_f.read(256 * 1024)
                     if not data:
                         break
                     write_result = grid_in.write(data)
                     if inspect.isawaitable(write_result):
                         await write_result
-            finally:
-                close = getattr(stream, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
-        close_in = getattr(grid_in, "close", None)
-        if callable(close_in):
-            close_result = close_in()
-            if inspect.isawaitable(close_result):
-                await close_result
-    except Exception:
-        abort = getattr(grid_in, "abort", None)
-        if callable(abort):
-            try:
-                abort_result = abort()
-                if inspect.isawaitable(abort_result):
-                    await abort_result
-            except Exception:
-                pass
-        raise
+            close_in = getattr(grid_in, "close", None)
+            if callable(close_in):
+                close_res = close_in()
+                if inspect.isawaitable(close_res):
+                    await close_res
+        except Exception:
+            abort = getattr(grid_in, "abort", None)
+            if callable(abort):
+                try:
+                    abort_res = abort()
+                    if inspect.isawaitable(abort_res):
+                        await abort_res
+                except Exception:
+                    pass
+            raise
 
-    ls.recording_file_id = str(getattr(grid_in, "_id", None) or getattr(grid_in, "id", ""))
-    if not ls.recording_file_id:
-        raise VideoProcessingError("Could not determine finalized recording file id.")
-    await ls.save()
+        ls.recording_file_id = str(getattr(grid_in, "_id", None) or getattr(grid_in, "id", ""))
+        if not ls.recording_file_id:
+            raise VideoProcessingError("Could not determine finalized recording file id.")
 
-    path = None
-    try:
-        path = await download_recording_to_temp(str(ls.id), bucket=bucket)
-        summary = await _probe_recording_path(path)
+        ls.recording_has_video = bool(summary.get("has_video"))
         ls.recording_has_audio = bool(summary.get("has_audio"))
-        probed_duration = summary.get("duration_seconds")
-        if probed_duration is not None:
-            ls.recording_duration_seconds = max(0, int(round(probed_duration)))
-    except Exception as exc:
-        logger.warning("Session %s: finalized recording probe failed: %s", ls.id, exc)
+        ls.recording_width = summary.get("width")
+        ls.recording_height = summary.get("height")
+        ls.recording_size_bytes = summary.get("size_bytes") or (os.path.getsize(final_path) if os.path.exists(final_path) else None)
+        probed_dur = summary.get("duration_seconds")
+        if probed_dur is not None:
+            ls.recording_duration_seconds = max(0, int(round(probed_dur)))
     finally:
-        if path:
-            await cleanup_temp_file(path)
+        await cleanup_temp_file(raw_path)
+        if seekable_path:
+            await cleanup_temp_file(seekable_path)
 
     ls.recording_status = "partial" if partial else "idle"
     ls.recording_is_partial = bool(partial)
     ls.recording_upload_id = None
     ls.updated_at = datetime.utcnow()
     await ls.save()
+
+    logger.info(
+        "Session %s: recording finalized successfully (size=%s bytes, duration=%ss, video=%s %sx%s, audio=%s, file_id=%s)",
+        ls.id,
+        ls.recording_size_bytes,
+        ls.recording_duration_seconds,
+        ls.recording_has_video,
+        ls.recording_width,
+        ls.recording_height,
+        ls.recording_has_audio,
+        ls.recording_file_id,
+    )
 
     delete = getattr(bucket, "delete", None)
     if callable(delete):
@@ -493,9 +641,67 @@ async def finalize_recording(
     return {
         "recording_file_id": ls.recording_file_id,
         "recording_duration_seconds": ls.recording_duration_seconds,
+        "recording_has_video": ls.recording_has_video,
         "recording_has_audio": ls.recording_has_audio,
+        "recording_width": ls.recording_width,
+        "recording_height": ls.recording_height,
+        "recording_size_bytes": ls.recording_size_bytes,
         "recording_is_partial": ls.recording_is_partial,
     }
+
+
+async def purge_expired_recordings(
+    retention_days: Optional[int] = None,
+    bucket: Optional[AsyncIOMotorGridFSBucket] = None,
+) -> int:
+    """Purge recording files older than RECORDING_RETENTION_DAYS.
+
+    If retention_days is 0 (or None when configured as 0), recordings are kept forever.
+    """
+    if retention_days is None:
+        retention_days = int(getattr(settings, "recording_retention_days", 0) or 0)
+    if retention_days <= 0:
+        return 0
+
+    if bucket is None:
+        bucket = get_gridfs_bucket()
+
+    from datetime import timedelta
+    cutoff = datetime.utcnow() - timedelta(days=retention_days)
+    purged_count = 0
+    total_bytes = 0
+
+    sessions = await LiveSession.find({
+        "recording_file_id": {"$ne": None},
+        "$or": [
+            {"ended_at": {"$lt": cutoff}},
+            {"ended_at": None, "created_at": {"$lt": cutoff}},
+        ],
+    }).to_list()
+
+    delete = getattr(bucket, "delete", None)
+    for ls in sessions:
+        file_id_str = ls.recording_file_id
+        if not file_id_str:
+            continue
+        try:
+            oid = ObjectId(file_id_str)
+            if callable(delete):
+                del_res = delete(oid)
+                if inspect.isawaitable(del_res):
+                    await del_res
+            purged_count += 1
+            if getattr(ls, "recording_size_bytes", None):
+                total_bytes += ls.recording_size_bytes
+            ls.recording_file_id = None
+            ls.recording_status = "idle"
+            ls.updated_at = datetime.utcnow()
+            await ls.save()
+        except Exception as exc:
+            logger.warning("Failed to purge recording for session %s: %s", ls.id, exc)
+
+    logger.info("Purged %d expired recordings (> %d days old), freed %d bytes", purged_count, retention_days, total_bytes)
+    return purged_count
 
 
 async def cleanup_recording_chunks(
@@ -628,6 +834,28 @@ def _import_whisper() -> Any:
             "Whisper is not installed or not available."
         ) from exc
     return whisper
+
+
+_faster_whisper_model_cache: dict[tuple[str, str], Any] = {}
+_faster_whisper_cache_lock = threading.Lock()
+
+
+def get_faster_whisper_model(model_name: str, compute_type: str = "int8") -> Any:
+    """Return a cached faster-whisper WhisperModel singleton."""
+    with _faster_whisper_cache_lock:
+        key = (model_name, compute_type)
+        model = _faster_whisper_model_cache.get(key)
+        if model is None:
+            from faster_whisper import WhisperModel
+            cpu_threads = max(1, os.cpu_count() or 4)
+            model = WhisperModel(
+                model_name,
+                device="cpu",
+                compute_type=compute_type,
+                cpu_threads=cpu_threads,
+            )
+            _faster_whisper_model_cache[key] = model
+        return model
 
 
 def get_whisper_model(model_name: str) -> Any:
@@ -1087,13 +1315,9 @@ def _build_video_notes_pdf(notes: dict) -> bytes:
         pdf.ln(2)
 
     ss_info = notes.get("screen_sharing")
-    snap_images = notes.get("snapshot_images") or []
-    if (isinstance(ss_info, dict) and ss_info.get("summary")) or snap_images:
-        pdf.section_heading("Screen-Sharing Content & Snapshots")
-        if isinstance(ss_info, dict) and ss_info.get("summary"):
-            pdf.render_paragraphs(ss_info["summary"], line_height=6)
-        if snap_images:
-            pdf.render_snapshot_gallery(snap_images)
+    if isinstance(ss_info, dict) and ss_info.get("summary"):
+        pdf.section_heading("Screen-Sharing Content")
+        pdf.render_paragraphs(ss_info["summary"], line_height=6)
 
     rec_info = notes.get("recording_info")
     if isinstance(rec_info, dict) and rec_info.get("available"):

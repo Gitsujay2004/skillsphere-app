@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
 import { api } from "../lib/api.js";
+import { createResumeAnalysisRequestGuard, resumeIdentity, sameResumeIdentity } from "../lib/resumeAnalysisRequest.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
@@ -84,23 +85,34 @@ export default function ResumeAnalyser() {
   const [dragOver, setDragOver] = useState(false);
   const [uploadedFile, setUploadedFile] = useState(null);
   const fileInputRef = useRef(null);
+  const analysisRequestRef = useRef(null);
+  const resumeIdentityRef = useRef(resumeIdentity(null));
+  if (!analysisRequestRef.current) analysisRequestRef.current = createResumeAnalysisRequestGuard();
 
   useEffect(() => {
-    // Always mirror the authenticated user's CURRENT resume analysis so old
-    // skills never linger after a resume replacement or removal.
-    setAnalysis(user?.resume_analysis ?? null);
-    setAnalyzedAt(user?.resume_analysis_updated_at ?? null);
+    const identity = resumeIdentity(user);
+    if (!sameResumeIdentity(identity, resumeIdentityRef.current)) {
+      resumeIdentityRef.current = identity;
+      analysisRequestRef.current.invalidate();
+      setAnalysis(user?.resume_analysis ?? null);
+      setAnalyzedAt(user?.resume_analysis_updated_at ?? null);
+      setUploadedFile(user?.resume_filename ? { name: user.resume_filename } : null);
+    }
     api.getQuizResults().then((d) => setQuizResults(d.results || [])).catch(() => {}).finally(() => setQuizLoading(false));
   }, [user]);
 
   async function runAnalysis(force = false) {
+    const isCurrent = analysisRequestRef.current.start();
     setLoading(true); setError("");
     try {
       const data = await api.analyzeResume(force);
+      if (!isCurrent()) return;
       setAnalysis(data.analysis);
       setAnalyzedAt(data.analyzed_at);
-      await refreshUser();
-    } catch (err) { setError(err.message); } finally { setLoading(false); }
+      const freshUser = await refreshUser();
+      if (!isCurrent()) return;
+      resumeIdentityRef.current = resumeIdentity(freshUser);
+    } catch (err) { if (isCurrent()) setError(err.message); } finally { if (isCurrent()) setLoading(false); }
   }
 
   async function handleResumeUpload(file) {
@@ -108,25 +120,30 @@ export default function ResumeAnalyser() {
     const allowed = ["application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/msword"];
     if (!allowed.includes(file.type)) { setResumeError("Only PDF and DOCX files are accepted"); return; }
     if (file.size > 5 * 1024 * 1024) { setResumeError("Resume must be under 5 MB"); return; }
+    analysisRequestRef.current.invalidate();
     setResumeUploading(true); setResumeError("");
+    setUploadedFile(null); setAnalysis(null); setAnalyzedAt(null);
     try {
       const fd = new FormData();
       fd.append("resume", file);
       await api.uploadResume(fd);
+      analysisRequestRef.current.invalidate();
+      const freshUser = await refreshUser();
+      resumeIdentityRef.current = resumeIdentity(freshUser);
       setUploadedFile({ name: file.name, size: file.size });
-      setAnalysis(null); setAnalyzedAt(null);
-      await refreshUser();
     } catch (err) { setResumeError(err.message); } finally { setResumeUploading(false); }
   }
 
   async function handleResumeRemove() {
     if (!confirm("Remove your uploaded resume?")) return;
+    analysisRequestRef.current.invalidate();
     setResumeUploading(true); setResumeError("");
+    setUploadedFile(null); setAnalysis(null); setAnalyzedAt(null);
     try {
       await api.removeResume();
-      setUploadedFile(null);
-      setAnalysis(null); setAnalyzedAt(null);
-      await refreshUser();
+      analysisRequestRef.current.invalidate();
+      const freshUser = await refreshUser();
+      resumeIdentityRef.current = resumeIdentity(freshUser);
     } catch (err) { setResumeError(err.message); } finally { setResumeUploading(false); }
   }
 

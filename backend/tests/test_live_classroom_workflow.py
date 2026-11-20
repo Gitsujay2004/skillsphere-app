@@ -204,6 +204,7 @@ def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
                 learner_snap_resp = await client.post(
                     f"/api/live-sessions/{ls.id}/snapshots",
                     headers={"Authorization": f"Bearer {learner_token}"},
+                    data={"source": "whiteboard", "type": "whiteboard"},
                     files={"file": ("snap.png", _make_png_bytes(), "image/png")},
                 )
                 assert learner_snap_resp.status_code == 403
@@ -339,7 +340,6 @@ def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
                 # Simulate the notes job completing and storing its PDF in GridFS
                 import asyncio
 
-                from app.services.local_notes import select_gallery_images
                 from app.services.notes_pdf import notes_pdf_filename, render_notes_pdf
                 from app.services.session_notes import basic_session_notes, enrich_session_notes
 
@@ -363,13 +363,25 @@ def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
                         "next_steps": ["Practice cancellation handling"],
                         "sources": {"snapshots": 2, "transcript": True},
                         "warnings": [],
+                        "extracted_content": [
+                            {
+                                "title": "Event Loop Diagram",
+                                "timestamp": "00:04:00",
+                                "paragraphs": ["OCR: one event loop schedules many coroutines."],
+                                "bullets": ["OCR: tasks yield control at await points"],
+                            },
+                            {
+                                "title": "TaskGroup Code Demo",
+                                "timestamp": "00:05:00",
+                                "paragraphs": ["OCR: async with asyncio.TaskGroup() as tg:"],
+                                "bullets": ["OCR: tg.create_task(worker())"],
+                            },
+                        ],
                     }
                 )
                 ls = await LiveSession.get(ls.id)
                 notes = await enrich_session_notes(ls, notes, 0, viewer_is_teacher=False)
-                snapshot_images = await live_sessions_route._load_session_snapshot_images(ls, 0)
-                gallery = select_gallery_images(snapshot_images, [])
-                pdf_bytes = await asyncio.to_thread(render_notes_pdf, notes, ls.skill, gallery)
+                pdf_bytes = await asyncio.to_thread(render_notes_pdf, notes, ls.skill)
                 file_id = await fake_gridfs.upload_from_stream(
                     notes_pdf_filename(ls.skill, ls.ended_at),
                     pdf_bytes,
@@ -392,7 +404,10 @@ def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
                 assert pdf_resp.content.startswith(b"%PDF-")
 
                 pdf_text, img_count = _extract_pdf_text_and_images(pdf_resp.content)
-                assert img_count == 2
+                assert img_count == 0
+                assert "Supporting Source Details" in pdf_text
+                assert "OCR: one event loop schedules many coroutines." in pdf_text
+                assert "OCR: async with asyncio.TaskGroup() as tg:" in pdf_text
                 assert "Mastering Asyncio Event Loops" in pdf_text
                 assert "Ada Lovelace" in pdf_text
                 assert "Alan Turing" in pdf_text
@@ -400,7 +415,8 @@ def test_snapshots_recording_streaming_and_rich_pdf_download(monkeypatch):
                 assert "TaskGroup Code Demo" in pdf_text
                 assert "asyncio.gather" in pdf_text
                 assert "Recording Information" in pdf_text
-                assert f"/api/live-sessions/{ls.id}/recording" in pdf_text
+                compact_pdf_text = "".join(pdf_text.split())
+                assert f"/api/live-sessions/{ls.id}/recording" in compact_pdf_text
         finally:
             live_sessions_route.get_gridfs_bucket = orig_bucket_fn
             await _cleanup([teacher.id, learner.id, outsider.id], [ls.id])

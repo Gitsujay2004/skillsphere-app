@@ -169,6 +169,7 @@ def test_snapshot_validation_and_metadata(monkeypatch):
                 learner_resp = await client.post(
                     f"/api/live-sessions/{live.id}/snapshots",
                     headers={"Authorization": f"Bearer {learner_token}"},
+                    data={"source": "whiteboard", "type": "whiteboard"},
                     files={"file": ("snap.png", _png_bytes(), "image/png")},
                 )
                 assert learner_resp.status_code == 403
@@ -226,6 +227,12 @@ def test_snapshot_validation_and_metadata(monkeypatch):
                 stored = await LiveSession.get(live.id)
                 assert stored.screen_snapshots[0]["source"] == "whiteboard"
                 assert stored.screen_snapshots[0]["t_offset_ms"] == 1234
+                stored_file_id = ObjectId(stored.screen_snapshots[0]["file_id"])
+                stored_meta = fake_gridfs.files[stored_file_id][1]
+                assert stored_meta["session_id"] == str(live.id)
+                assert stored_meta["kind"] == "snapshot"
+                assert stored_meta["type"] == "whiteboard"
+                assert stored_meta["t_offset_ms"] == 1234
         finally:
             await _cleanup([teacher, learner, outsider], [live, ended])
 

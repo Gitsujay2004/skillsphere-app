@@ -119,6 +119,9 @@ class User(Document):
     skills_learning: list[str] = []
 
     resume_url: Optional[str] = None
+    resume_id: Optional[str] = None
+    resume_filename: Optional[str] = None
+    resume_content_hash: Optional[str] = None
     resume_analysis: Optional[dict] = None
     resume_analysis_updated_at: Optional[datetime] = None
 

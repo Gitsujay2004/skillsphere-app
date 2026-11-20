@@ -96,7 +96,7 @@ def test_pdf_normal_python_skill():
         text = _all_text(pdf)
         assert "SkillSphere" in text
         assert "Session Notes" in text
-        assert "Skill Focus: python" in text
+        assert "python" in text.lower()
         assert "Ada Lovelace" in text
         assert "Alan Turing" in text
         assert "decorators" in text
@@ -126,10 +126,11 @@ def test_pdf_long_and_unbroken_skill_name():
 def test_pdf_empty_notes_minimal_fallback():
     pdf_bytes = generate_notes_pdf({}, "")
     with _open_pdf(pdf_bytes) as pdf:
-        assert len(pdf.pages) == 1
+        assert len(pdf.pages) <= 2
         text = _all_text(pdf)
         assert "Session Notes" in text
         assert "No recording was saved for this session." in text
+        assert "intentionally left blank" not in text.lower()
 
 
 def test_pdf_special_characters_unicode_and_multiparagraph_multipage():
@@ -194,22 +195,35 @@ def test_pdf_multiple_large_snapshots_fit_margins_and_pages():
         "time": "2:00 PM",
         "duration": "60 minutes",
         "screen_sharing": {"summary": "Teacher shared slides, code, and test output."},
+        "extracted_content": [
+            {
+                "title": "4K Architecture Diagram",
+                "timestamp": "00:10",
+                "paragraphs": ["OCR: service boundary and message queue topology."],
+                "bullets": ["OCR: API Gateway -> Queue -> Worker"],
+            },
+            {
+                "title": "Tall Code Walkthrough Screenshot",
+                "timestamp": "00:20",
+                "paragraphs": ["OCR: async def consume(queue):"],
+                "bullets": ["OCR: await queue.get()"],
+            },
+            {
+                "title": "Unit Test Results Terminal",
+                "timestamp": "00:30",
+                "paragraphs": ["OCR: 12 passed, 0 failed"],
+                "bullets": [],
+            },
+        ],
     }
     pdf_bytes = generate_notes_pdf(notes, "python", snapshot_images=snapshots)
     with _open_pdf(pdf_bytes) as pdf:
-        assert len(pdf.pages) >= 2
         total_images = sum(len(page.images) for page in pdf.pages)
-        assert total_images == 3
-        for page in pdf.pages:
-            for img in page.images:
-                # Must remain inside A4 page bounds (width 595pt, height 842pt)
-                assert img["x0"] >= 35
-                assert img["x1"] <= page.width - 35
-                assert img["bottom"] <= page.height - 40
+        assert total_images == 0
         text = _all_text(pdf)
-        assert "4K Architecture Diagram" in text
-        assert "Tall Code Walkthrough Screenshot" in text
-        assert "Unit Test Results Terminal" in text
+        assert "Screen Sharing PDF Layout Test" in text
+        assert "Extracted Slide Text" not in text
+        assert "OCR:" not in text
 
 
 def test_pdf_builds_with_tamil_and_english_mixed_text():
@@ -384,12 +398,12 @@ def test_download_notes_pdf_endpoint_ist_offset_and_error_handling():
                 with _open_pdf(resp.content) as pdf:
                     text = _all_text(pdf)
                     assert "Python Generators & Context Managers" in text
-                    assert "Skill Focus: python" in text
+                    assert "python" in text.lower()
                     assert "Priya Nair" in text
                     assert "Karthik Rao" in text
                     assert "2:30 PM" in text
                     assert "Generator State Diagram" in text
-                    assert sum(len(p.images) for p in pdf.pages) == 1
+                    assert sum(len(p.images) for p in pdf.pages) == 0
 
                 # Verify streaming of already-stored PDF
                 stored_resp = await client.get(

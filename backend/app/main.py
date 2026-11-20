@@ -1,3 +1,4 @@
+import asyncio
 import os
 import traceback
 import logging
@@ -30,11 +31,17 @@ logger = logging.getLogger("skillsphere")
 async def lifespan(app: FastAPI):
     await init_db()
 
+    sweeper_task = None
+    worker_task = None
     try:
         from app.services import local_notes
 
         recovery = await local_notes.startup_recovery()
         logger.info("[STARTUP] Notes pipeline recovery: %s", recovery)
+        if getattr(settings, "notes_use_audio", False) or getattr(settings, "notes_use_local_llm", False):
+            asyncio.create_task(asyncio.to_thread(local_notes.warmup_models))
+        sweeper_task = asyncio.create_task(local_notes.start_notes_sweeper())
+        worker_task = asyncio.create_task(local_notes.start_notes_worker())
     except Exception:
         logger.exception("[STARTUP] Notes pipeline recovery failed")
 
@@ -48,7 +55,7 @@ async def lifespan(app: FastAPI):
         )
     else:
         logger.info("[STARTUP] GEMINI_API_KEY loaded — AI features enabled")
-        log_available_models()
+        await asyncio.to_thread(log_available_models)
 
     log_smtp_settings()
 
@@ -89,6 +96,14 @@ async def lifespan(app: FastAPI):
         )
 
     yield
+
+    for background_task in (worker_task, sweeper_task):
+        if background_task and not background_task.done():
+            background_task.cancel()
+            try:
+                await background_task
+            except Exception:
+                pass
 
 
 app = FastAPI(title="SkillSphere API", lifespan=lifespan)

@@ -10,6 +10,7 @@ from app.models.quiz_result import QuizResult
 from app.models.quiz_cache import QuizCache
 from app.core.security import get_current_user
 from app.core.gemini import get_gemini_client
+from app.services.resume_analysis import current_analysis_for_user
 
 router = APIRouter()
 
@@ -30,7 +31,7 @@ def get_detected_quiz_skills(user: User) -> list[str]:
     This is the single source of truth for which skills a quiz may be
     generated for. It is never a hardcoded, default, or global skill list.
     """
-    analysis = user.resume_analysis if isinstance(user.resume_analysis, dict) else {}
+    analysis = current_analysis_for_user(user) or {}
     raw = analysis.get("resume_skills") or []
     if not isinstance(raw, list):
         return []
@@ -47,6 +48,17 @@ def match_detected_skill(detected: list[str], requested: str) -> str | None:
         if skill.casefold() == wanted:
             return skill
     return None
+
+
+def _cache_filters(user: User, skill: str):
+    filters = [
+        QuizCache.user_id == str(user.id),
+        QuizCache.skill == skill,
+    ]
+    content_hash = getattr(user, "resume_content_hash", None)
+    if content_hash:
+        filters.append(QuizCache.resume_content_hash == content_hash)
+    return filters
 
 
 QUIZ_PROMPT = """You are a technical interview coach. Generate a skill quiz for the following:
@@ -97,10 +109,7 @@ async def generate_quiz(
         )
 
     if not regenerate:
-        cached = await QuizCache.find_one(
-            QuizCache.user_id == str(user.id),
-            QuizCache.skill == skill,
-        )
+        cached = await QuizCache.find_one(*_cache_filters(user, skill))
         if cached:
             return {"questions": cached.questions, "cached": True}
 
@@ -134,13 +143,11 @@ async def generate_quiz(
     if not questions:
         raise HTTPException(status_code=500, detail="No questions were generated — please try again")
 
-    existing = await QuizCache.find_one(
-        QuizCache.user_id == str(user.id),
-        QuizCache.skill == skill,
-    )
+    existing = await QuizCache.find_one(*_cache_filters(user, skill))
     if existing:
         existing.questions = questions
         existing.experience_level = user.experience_level
+        existing.resume_content_hash = getattr(user, "resume_content_hash", None)
         existing.created_at = datetime.utcnow()
         await existing.save()
     else:
@@ -148,6 +155,7 @@ async def generate_quiz(
             user_id=str(user.id),
             skill=skill,
             experience_level=user.experience_level,
+            resume_content_hash=getattr(user, "resume_content_hash", None),
             questions=questions,
         )
         await cache.insert()

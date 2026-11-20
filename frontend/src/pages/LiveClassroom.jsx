@@ -11,6 +11,11 @@ import {
   formatRecordingDuration,
   isScreenShareSupported,
   stepZoom,
+  acquireMediaStream,
+  mapMediaErrorToMessage,
+  computeRmsLevel,
+  hasAudioSender,
+  mergeRemoteStreams,
 } from "../lib/liveClassroomUtils.mjs";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
@@ -26,6 +31,7 @@ import {
   Hand,
   ScreenShare,
   Camera,
+  FileText,
   Square,
   Circle,
   AlertCircle,
@@ -36,8 +42,12 @@ import {
   ZoomIn,
   ZoomOut,
   RotateCcw,
+  Volume2,
+  VolumeX,
+  Sliders,
+  X,
 } from "lucide-react";
-import { showToast } from "../lib/toast.js";
+import { showToast, showError } from "../lib/toast.js";
 
 // TURN is optional but required for reliable mobile/cellular sessions. Configure
 // VITE_TURN_URL, VITE_TURN_USER, and VITE_TURN_PASS in frontend/.env.
@@ -161,6 +171,7 @@ const Whiteboard = forwardRef(function Whiteboard({ wsRef, isTeacher, onBeforeCl
   const historyRef = useRef([]);
 
   useImperativeHandle(ref, () => ({
+    getCanvas: () => canvasRef.current,
     hasStrokes: () => historyRef.current.length > 0,
     getStrokeCount: () => historyRef.current.length,
     capturePng: () =>
@@ -481,6 +492,221 @@ function ClassroomChat({ messages, onSend }) {
 }
 
 
+// ── Reusable Remote Audio Player ──────────────────────────────
+function RemoteAudio({ stream, version = 0, audioRef, onBlockedChange }) {
+  const localRef = useRef(null);
+  const [blocked, setBlocked] = useState(false);
+
+  const setAudioElement = useCallback((el) => {
+    localRef.current = el;
+    if (audioRef) audioRef.current = el;
+  }, [audioRef]);
+
+  useEffect(() => {
+    const el = localRef.current;
+    if (!el) return;
+    if (!stream || stream.getAudioTracks().length === 0) {
+      el.srcObject = null;
+      setBlocked(false);
+      onBlockedChange?.(false);
+      return;
+    }
+
+    el.srcObject = stream;
+    const playPromise = el.play();
+    if (playPromise !== undefined) {
+      playPromise
+        .then(() => {
+          setBlocked(false);
+          onBlockedChange?.(false);
+        })
+        .catch((err) => {
+          if (err?.name === "NotAllowedError") {
+            setBlocked(true);
+            onBlockedChange?.(true);
+          }
+          console.warn("[RemoteAudio] play blocked by browser autoplay policy:", err?.name);
+        });
+    }
+  }, [stream, version, onBlockedChange]);
+
+  const handleUnblock = () => {
+    const el = localRef.current;
+    if (el) {
+      el.play()
+        .then(() => {
+          setBlocked(false);
+          onBlockedChange?.(false);
+        })
+        .catch(() => {});
+    }
+  };
+
+  return (
+    <>
+      <audio ref={setAudioElement} autoPlay playsInline />
+      {blocked && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 z-50 bg-amber-500 text-stone-900 font-semibold text-xs px-4 py-2.5 rounded-xl shadow-xl flex items-center gap-2 animate-bounce border border-amber-600">
+          <Volume2 size={16} className="shrink-0" />
+          <span>Remote audio blocked by browser autoplay policy.</span>
+          <button
+            type="button"
+            onClick={handleUnblock}
+            className="bg-stone-900 text-white px-2.5 py-1 rounded-lg hover:bg-stone-800 transition shadow font-medium"
+          >
+            Tap to enable sound
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
+// ── Test Microphone & Audio Diagnostic Modal ────────────────────
+function TestMicrophoneModal({
+  open,
+  onClose,
+  inCall,
+  audioMuted,
+  micLevel,
+  selectedAudioDeviceId,
+  onSelectDevice,
+  localTrack,
+  audioContextState,
+}) {
+  const [devices, setDevices] = useState([]);
+  const [deviceError, setDeviceError] = useState(null);
+
+  useEffect(() => {
+    if (!open) return;
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) {
+      setDeviceError("Device enumeration is not supported in this browser.");
+      return;
+    }
+    navigator.mediaDevices
+      .enumerateDevices()
+      .then((all) => {
+        const inputs = all.filter((d) => d.kind === "audioinput");
+        setDevices(inputs);
+        setDeviceError(null);
+      })
+      .catch((err) => {
+        setDeviceError(err.message || "Failed to list audio devices.");
+      });
+  }, [open]);
+
+  if (!open) return null;
+
+  const isTrackMutedByOs = Boolean(localTrack && localTrack.muted);
+  const trackLabel = localTrack?.label || "Default audio input";
+  const readyState = localTrack?.readyState || (inCall ? "not acquired" : "call not joined");
+
+  return (
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
+      <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl dark:bg-stone-900 border border-stone-200 dark:border-stone-800 text-stone-900 dark:text-stone-100 space-y-4 animate-scale-in">
+        <div className="flex items-center justify-between border-b border-stone-200 dark:border-stone-800 pb-3">
+          <div className="flex items-center gap-2">
+            <Sliders size={18} className="text-brand-500" />
+            <h3 className="text-sm font-semibold">Test Microphone & Diagnostics</h3>
+          </div>
+          <button type="button" onClick={onClose} className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-200">
+            <X size={18} />
+          </button>
+        </div>
+
+        {/* Device Picker */}
+        <div className="space-y-1.5">
+          <label className="text-xs font-medium text-stone-600 dark:text-stone-400">
+            Microphone Device
+          </label>
+          {deviceError ? (
+            <p className="text-xs text-rose-600 dark:text-rose-400">{deviceError}</p>
+          ) : (
+            <select
+              value={selectedAudioDeviceId || ""}
+              onChange={(e) => onSelectDevice(e.target.value)}
+              className="w-full text-xs rounded-xl border border-stone-300 dark:border-stone-700 bg-white dark:bg-stone-800 p-2.5 text-stone-900 dark:text-stone-100 focus:outline-none focus:ring-2 focus:ring-brand-500"
+            >
+              {devices.length === 0 && <option value="">Default Microphone</option>}
+              {devices.map((d, i) => (
+                <option key={d.deviceId || i} value={d.deviceId}>
+                  {d.label || `Microphone ${i + 1}`}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        {/* Live Audio Level Meter */}
+        <div className="rounded-xl bg-stone-50 dark:bg-stone-800/60 p-3.5 space-y-2 border border-stone-200 dark:border-stone-700">
+          <div className="flex items-center justify-between text-xs">
+            <span className="font-medium text-stone-600 dark:text-stone-300">Live Input Level</span>
+            <span className="font-mono text-stone-500 dark:text-stone-400">{Math.round(micLevel * 100)}%</span>
+          </div>
+          <div className="h-3 w-full overflow-hidden rounded-full bg-stone-200 dark:bg-stone-700">
+            <div
+              className={`h-full rounded-full transition-all duration-100 ${
+                micLevel > 0.6 ? "bg-amber-500" : micLevel > 0.05 ? "bg-mint-500" : "bg-stone-400"
+              }`}
+              style={{ width: `${Math.round(micLevel * 100)}%` }}
+            />
+          </div>
+          <p className="text-[11px] text-stone-500 dark:text-stone-400">
+            {audioMuted
+              ? "Microphone is muted in classroom controls."
+              : micLevel > 0.03
+              ? "Speaking detected! Your microphone is transmitting clearly."
+              : "No sound detected. Speak into your microphone to verify."}
+          </p>
+        </div>
+
+        {/* Track Diagnostics */}
+        <div className="rounded-xl border border-stone-200 dark:border-stone-800 p-3 space-y-1.5 text-xs">
+          <div className="font-semibold text-stone-700 dark:text-stone-300 mb-1">Track Diagnostics</div>
+          <div className="flex justify-between text-stone-500 dark:text-stone-400">
+            <span>Device</span>
+            <span className="truncate max-w-[200px] text-stone-800 dark:text-stone-200 font-medium">{trackLabel}</span>
+          </div>
+          <div className="flex justify-between text-stone-500 dark:text-stone-400">
+            <span>Ready State</span>
+            <span className={readyState === "live" ? "text-mint-600 dark:text-mint-400 font-semibold" : "text-rose-600 font-semibold"}>
+              {readyState}
+            </span>
+          </div>
+          <div className="flex justify-between text-stone-500 dark:text-stone-400">
+            <span>App Enabled</span>
+            <span className={localTrack?.enabled ? "text-mint-600 font-semibold" : "text-amber-600 font-semibold"}>
+              {localTrack?.enabled ? "Enabled (unmuted)" : "Muted in app"}
+            </span>
+          </div>
+          <div className="flex justify-between text-stone-500 dark:text-stone-400">
+            <span>OS/Hardware Mute</span>
+            <span className={isTrackMutedByOs ? "text-rose-600 font-bold" : "text-mint-600 font-medium"}>
+              {isTrackMutedByOs ? "MUTED by OS / Switch" : "No OS mute"}
+            </span>
+          </div>
+          <div className="flex justify-between text-stone-500 dark:text-stone-400">
+            <span>AudioContext</span>
+            <span className="font-mono text-stone-800 dark:text-stone-200">{audioContextState || "idle"}</span>
+          </div>
+        </div>
+
+        {isTrackMutedByOs && (
+          <div className="rounded-xl bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800 p-2.5 text-xs text-rose-700 dark:text-rose-300">
+            Your microphone is muted at the OS or hardware level. Check your physical headset button or Windows Settings &gt; Privacy &gt; Microphone.
+          </div>
+        )}
+
+        <div className="flex justify-end pt-2">
+          <Button variant="primary" size="sm" onClick={onClose}>
+            Done
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Main LiveClassroom ─────────────────────────────────────────
 
 export default function LiveClassroom() {
@@ -496,6 +722,16 @@ export default function LiveClassroom() {
   const [wsStatus, setWsStatus] = useState("disconnected");
   const [audioMuted, setAudioMuted] = useState(false);
   const [videoMuted, setVideoMuted] = useState(false);
+  const [audioPlayBlocked, setAudioPlayBlocked] = useState(false);
+  const [testMicModalOpen, setTestMicModalOpen] = useState(false);
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState("");
+  const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState("");
+  const [micLevel, setMicLevel] = useState(0);
+  const [tabLevel, setTabLevel] = useState(0);
+  const [micSilentWarning, setMicSilentWarning] = useState(false);
+  const [remoteAudioStream, setRemoteAudioStream] = useState(null);
+  const [remoteAudioVersion, setRemoteAudioVersion] = useState(0);
+  const [audioStats, setAudioStats] = useState({ bytesSent: 0, bytesReceived: 0 });
   const [handRaised, setHandRaised] = useState(false);
   const [raisedHands, setRaisedHands] = useState([]);
   const [chatMessages, setChatMessages] = useState([]);
@@ -532,6 +768,14 @@ export default function LiveClassroom() {
   const [capturingSnapshot, setCapturingSnapshot] = useState(false);
   const [mediaNotice, setMediaNotice] = useState(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [uploadingPresentation, setUploadingPresentation] = useState(false);
+
+  const screenShareActive = Boolean(screenSharing || remoteScreenSharing);
+  const snapshotStatus = capturingSnapshot
+    ? "Uploading snapshots"
+    : screenShareActive
+    ? "Capturing snapshots"
+    : "Waiting for screen sharing";
 
   const canShareScreen = isScreenShareSupported();
   const updateDebug = useCallback((patch) => {
@@ -545,6 +789,7 @@ export default function LiveClassroom() {
   const remoteScreenVideoRef = useRef(null);
   const localScreenVideoRef = useRef(null);
   const remoteAudioRef = useRef(null);
+  const sharedAudioCtxRef = useRef(null);
 
   const pcRef = useRef(null);
   const localStreamRef = useRef(null);
@@ -585,6 +830,16 @@ export default function LiveClassroom() {
   const lastWhiteboardStrokeCountRef = useRef(0);
   const lastScreenSignatureRef = useRef(null);
   const screenSnapshotBusyRef = useRef(false);
+  const snapshotSequenceRef = useRef(0);
+  const lastIncomingSnapshotAtRef = useRef(0);
+  const presentationInputRef = useRef(null);
+
+  const snapshotClientId = useCallback(() => {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      return crypto.randomUUID();
+    }
+    return `snap_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }, []);
 
   const attachLocalVideo = useCallback((el) => {
     localVideoRef.current = el;
@@ -619,10 +874,11 @@ export default function LiveClassroom() {
   }, []);
 
   const attachRemoteAudio = useCallback((el) => {
-    remoteAudioRef.current = el;
-    if (el && remoteAudioStreamRef.current) {
-      el.srcObject = remoteAudioStreamRef.current;
-      el.play?.().catch(() => {});
+    if (el) remoteAudioRef.current = el;
+    const targetEl = el || remoteAudioRef.current;
+    if (targetEl && remoteAudioStreamRef.current) {
+      targetEl.srcObject = remoteAudioStreamRef.current;
+      targetEl.play?.().catch(() => {});
     }
   }, []);
 
@@ -733,12 +989,16 @@ export default function LiveClassroom() {
     recordingStatus,
     recordingDuration,
     recordingError,
+    recordingWarning,
+    recordingMode,
+    isTabHidden,
     recordedBlobUrl,
     audioLevels,
     startRecording,
     stopRecording,
     uploadRecording,
     clearRecordingError,
+    clearRecordingWarning,
   } = useRecording({
     liveSessionId,
     isTeacher,
@@ -747,8 +1007,206 @@ export default function LiveClassroom() {
     remoteAudioStreamRef,
     remoteScreenStreamRef,
     screenShareStreamRef,
+    sharedAudioCtxRef,
     onRecordingStateChange: notifyRecordingState,
+    mainTab,
+    whiteboardRef,
   });
+
+  const resumeAudioContext = useCallback(() => {
+    try {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      let ctx = sharedAudioCtxRef.current;
+      if (!ctx || ctx.state === "closed") {
+        ctx = new AudioCtx();
+        sharedAudioCtxRef.current = ctx;
+      }
+      if (ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+      return ctx;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Global user-gesture audio unlock: clicking anywhere resumes suspended AudioContext
+  useEffect(() => {
+    const unlock = () => {
+      if (sharedAudioCtxRef.current && sharedAudioCtxRef.current.state === "suspended") {
+        sharedAudioCtxRef.current.resume().catch(() => {});
+      }
+    };
+    window.addEventListener("click", unlock, { passive: true });
+    window.addEventListener("keydown", unlock, { passive: true });
+    return () => {
+      window.removeEventListener("click", unlock);
+      window.removeEventListener("keydown", unlock);
+    };
+  }, []);
+
+  // Live mic and tab level measurement via shared AudioContext
+  useEffect(() => {
+    if (!inCall) {
+      setMicLevel(0);
+      setTabLevel(0);
+      return;
+    }
+
+    const ctx = resumeAudioContext();
+    if (!ctx) return;
+
+    let micSource = null;
+    let micAnalyser = null;
+    let micData = null;
+
+    let tabSource = null;
+    let tabAnalyser = null;
+    let tabData = null;
+
+    const micTrack = localStreamRef.current?.getAudioTracks?.()[0];
+    if (micTrack && micTrack.readyState === "live" && !audioMuted) {
+      try {
+        micSource = ctx.createMediaStreamSource(new MediaStream([micTrack]));
+        micAnalyser = ctx.createAnalyser();
+        micAnalyser.fftSize = 256;
+        micSource.connect(micAnalyser);
+        micData = new Uint8Array(micAnalyser.fftSize);
+      } catch (err) {
+        console.warn("[AudioMeter] mic setup error:", err);
+      }
+    }
+
+    const tabTrack = screenAudioTrackRef.current || screenShareStreamRef.current?.getAudioTracks?.()[0];
+    if (tabTrack && tabTrack.readyState === "live") {
+      try {
+        tabSource = ctx.createMediaStreamSource(new MediaStream([tabTrack]));
+        tabAnalyser = ctx.createAnalyser();
+        tabAnalyser.fftSize = 256;
+        tabSource.connect(tabAnalyser);
+        tabData = new Uint8Array(tabAnalyser.fftSize);
+      } catch (err) {
+        console.warn("[AudioMeter] tab setup error:", err);
+      }
+    }
+
+    const timer = setInterval(() => {
+      if (micAnalyser && micData && !audioMuted) {
+        micAnalyser.getByteTimeDomainData(micData);
+        const lvl = computeRmsLevel(micData, 4);
+        setMicLevel((prev) => (Math.abs(prev - lvl) < 0.02 ? prev : lvl));
+      } else {
+        setMicLevel(0);
+      }
+
+      if (tabAnalyser && tabData) {
+        tabAnalyser.getByteTimeDomainData(tabData);
+        const lvl = computeRmsLevel(tabData, 4);
+        setTabLevel((prev) => (Math.abs(prev - lvl) < 0.02 ? prev : lvl));
+      } else {
+        setTabLevel(0);
+      }
+    }, 150);
+
+    return () => {
+      clearInterval(timer);
+      try { micSource?.disconnect(); } catch {}
+      try { micAnalyser?.disconnect(); } catch {}
+      try { tabSource?.disconnect(); } catch {}
+      try { tabAnalyser?.disconnect(); } catch {}
+    };
+  }, [inCall, audioMuted, screenSharing, selectedAudioDeviceId, resumeAudioContext]);
+
+  // Stale mic watchdog: alert if unmuted with active track for > 5s with zero sound
+  useEffect(() => {
+    if (!inCall || audioMuted) {
+      setMicSilentWarning(false);
+      return;
+    }
+    const track = localStreamRef.current?.getAudioTracks?.()[0];
+    if (!track || track.readyState !== "live") {
+      setMicSilentWarning(false);
+      return;
+    }
+    if (micLevel > 0.03) {
+      setMicSilentWarning(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setMicSilentWarning(true);
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, [inCall, audioMuted, micLevel]);
+
+  // WebRTC Audio stats polling every 2s
+  useEffect(() => {
+    if (!inCall) return;
+    const interval = setInterval(async () => {
+      const pc = pcRef.current;
+      if (!pc || pc.connectionState === "closed") return;
+      try {
+        const stats = await pc.getStats();
+        let bytesSent = 0;
+        let bytesReceived = 0;
+        stats.forEach((report) => {
+          if (report.type === "outbound-rtp" && report.kind === "audio") {
+            bytesSent += report.bytesSent || 0;
+          } else if (report.type === "inbound-rtp" && report.kind === "audio") {
+            bytesReceived += report.bytesReceived || 0;
+          }
+        });
+        setAudioStats({ bytesSent, bytesReceived });
+      } catch {}
+    }, 2000);
+    return () => clearInterval(interval);
+  }, [inCall]);
+
+  async function switchAudioDevice(deviceId) {
+    setSelectedAudioDeviceId(deviceId);
+    if (!inCall) return;
+    try {
+      const res = await acquireMediaStream({
+        mediaDevices: navigator.mediaDevices,
+        audioDeviceId: deviceId,
+        audioOnly: true,
+      });
+      if (res.error || !res.audioTrack) {
+        showError(res.warning || "Failed to switch audio device.");
+        return;
+      }
+      const newTrack = res.audioTrack;
+      const oldStream = localStreamRef.current;
+      const oldTrack = oldStream?.getAudioTracks?.()[0];
+      if (oldTrack) {
+        try { oldTrack.stop(); } catch {}
+        try { oldStream.removeTrack(oldTrack); } catch {}
+      }
+      if (oldStream) {
+        oldStream.addTrack(newTrack);
+      } else {
+        localStreamRef.current = new MediaStream([newTrack]);
+      }
+      newTrack.enabled = !audioMuted;
+
+      const pc = pcRef.current;
+      if (pc && pc.connectionState !== "closed") {
+        const senders = pc.getSenders() || [];
+        const audioSender = senders.find(
+          (s) => s.track?.kind === "audio" && !screenSendersRef.current.includes(s)
+        );
+        if (audioSender) {
+          await audioSender.replaceTrack(newTrack);
+        } else {
+          pc.addTrack(newTrack, localStreamRef.current);
+          renegotiate();
+        }
+      }
+      showToast(`Switched microphone to ${newTrack.label || "new device"}`, { type: "success" });
+    } catch (err) {
+      showError(err.message || "Could not switch microphone.");
+    }
+  }
 
   const sessionIsLive = classStarted || session?.status === "live";
   const snapshotIntervalSeconds = Math.max(
@@ -756,10 +1214,14 @@ export default function LiveClassroom() {
     Number(
       session?.capture_config?.snapshot_interval_seconds
       || import.meta.env.VITE_SNAPSHOT_INTERVAL_SECONDS
-      || 15
-    ) || 15
+      || 10
+    ) || 10
   );
   const snapshotIntervalMs = snapshotIntervalSeconds * 1000;
+  const snapshotSkipUnchanged = (
+    session?.capture_config?.snapshot_skip_unchanged ??
+    (import.meta.env.VITE_SNAPSHOT_SKIP_UNCHANGED !== "false")
+  );
 
   useEffect(() => {
     if (!isTeacher || !sessionIsLive) return;
@@ -867,7 +1329,7 @@ export default function LiveClassroom() {
       snapshotInitialTimerRef.current = null;
     }
     if (snapshotTimerRef.current) {
-      clearInterval(snapshotTimerRef.current);
+      clearTimeout(snapshotTimerRef.current);
       snapshotTimerRef.current = null;
     }
   }
@@ -882,8 +1344,8 @@ export default function LiveClassroom() {
     intentionalHangupRef.current = true;
     clearReconnectTimer();
     clearSnapshotTimers();
-    if (snapshotTimerRef.current) { clearInterval(snapshotTimerRef.current); snapshotTimerRef.current = null; }
-    if (whiteboardTimerRef.current) { clearInterval(whiteboardTimerRef.current); whiteboardTimerRef.current = null; }
+    if (snapshotTimerRef.current) { clearTimeout(snapshotTimerRef.current); snapshotTimerRef.current = null; }
+    if (whiteboardTimerRef.current) { clearTimeout(whiteboardTimerRef.current); whiteboardTimerRef.current = null; }
     try { wsRef.current?.close(); } catch {}
     wsRef.current = null;
     try { screenTrackRef.current?.stop(); } catch {}
@@ -1117,12 +1579,13 @@ export default function LiveClassroom() {
     remoteCameraStreamRef.current = new MediaStream();
     remoteScreenStreamRef.current = new MediaStream();
     remoteAudioStreamRef.current = new MediaStream();
+    setRemoteAudioStream(remoteAudioStreamRef.current);
+    setRemoteAudioVersion((v) => v + 1);
     // The <video>/<audio> elements stay mounted across reconnects, so point them
     // at the freshly created MediaStream objects immediately instead of leaving
     // them bound to the previous (now empty) ones.
     attachRemoteCameraStream();
     attachRemoteScreenStream();
-    attachRemoteAudio();
     renegotiatingRef.current = false;
     makingOfferRef.current = false;
     ignoreOfferRef.current = false;
@@ -1203,6 +1666,15 @@ export default function LiveClassroom() {
         if (!cameraStream.getAudioTracks().some((t) => t.id === track.id)) {
           cameraStream.addTrack(track);
         }
+        track.onended = () => {
+          try { audioStream.removeTrack(track); } catch {}
+          try { cameraStream.removeTrack(track); } catch {}
+          setRemoteAudioVersion((v) => v + 1);
+        };
+        track.onmute = () => debugLog("[WebRTC] remote audio track muted", track.id);
+        track.onunmute = () => debugLog("[WebRTC] remote audio track unmuted", track.id);
+        setRemoteAudioStream(audioStream);
+        setRemoteAudioVersion((v) => v + 1);
         if (remoteAudioRef.current) {
           remoteAudioRef.current.srcObject = audioStream;
           remoteAudioRef.current.play?.().catch(() => {});
@@ -1645,6 +2117,7 @@ export default function LiveClassroom() {
           }
         }
       } else if (data.type === "snapshot_captured") {
+        lastIncomingSnapshotAtRef.current = Date.now();
         if (typeof data.snapshot_count === "number") {
           setSnapshotCount(data.snapshot_count);
         } else {
@@ -1766,27 +2239,21 @@ export default function LiveClassroom() {
     let stream = null;
 
     if (canCaptureMedia) {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: { width: 640, height: 480 } });
-      } catch (err) {
-        if (err.name === "NotFoundError" || err.name === "OverconstrainedError") {
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            setMediaNotice({ type: "info", text: "No camera detected — joined with microphone audio only." });
-          } catch (audioErr) {
-            setMediaNotice({
-              type: "info",
-              text: `Media devices unavailable (${audioErr.message}) — joined in view-only mode.`,
-            });
-          }
-        } else if (err.name === "NotAllowedError" || err.name === "PermissionDeniedError") {
-          setMediaNotice({
-            type: "info",
-            text: "Camera/microphone permission was denied — joined in receive-only mode so you can still view the session. Enable permissions in your browser bar to broadcast.",
-          });
-        } else {
-          setMediaNotice({ type: "info", text: `Could not start camera (${err.message}) — joined in view-only mode.` });
-        }
+      resumeAudioContext();
+      const res = await acquireMediaStream({
+        mediaDevices: navigator.mediaDevices,
+        audioDeviceId: selectedAudioDeviceId,
+        videoDeviceId: selectedVideoDeviceId,
+      });
+      stream = res.stream;
+      if (res.warning) {
+        setMediaNotice({ type: res.stream ? "info" : "warning", text: res.warning });
+        showToast(res.warning, { type: res.stream ? "info" : "warning" });
+      }
+      if (res.error && !res.stream) {
+        const msg = mapMediaErrorToMessage(res.error);
+        setMediaNotice({ type: "error", text: msg });
+        showError(msg);
       }
     } else {
       setMediaNotice({
@@ -1845,6 +2312,12 @@ export default function LiveClassroom() {
     if (remoteScreenVideoRef.current) remoteScreenVideoRef.current.srcObject = null;
     if (localScreenVideoRef.current) localScreenVideoRef.current.srcObject = null;
     if (remoteAudioRef.current) remoteAudioRef.current.srcObject = null;
+    setRemoteAudioStream(null);
+    setRemoteAudioVersion(0);
+    setAudioPlayBlocked(false);
+    setMicLevel(0);
+    setTabLevel(0);
+    setMicSilentWarning(false);
     remotePeerIdRef.current = null;
     pendingCandidatesRef.current = [];
     pendingOutgoingCandidatesRef.current = [];
@@ -1888,7 +2361,7 @@ export default function LiveClassroom() {
 
   const captureScreenSnapshot = useCallback(
     async (source = "manual", customLabel = "") => {
-      if (!isTeacher) return null;
+      if (!isTeacher && !remoteScreenSharing) return null;
       if (screenSnapshotBusyRef.current) {
         if (source === "manual") {
           setMediaNotice({ type: "info", text: "A snapshot is already being captured — try again in a moment." });
@@ -1896,16 +2369,30 @@ export default function LiveClassroom() {
         return null;
       }
 
-      const videoEl = screenSharing
+      const videoEl = isTeacher && screenSharing
         ? localScreenVideoRef.current
-        : remoteScreenSharing
-        ? remoteScreenVideoRef.current
-        : null;
-      if (!videoEl || !videoEl.srcObject || videoEl.readyState < 2 || !videoEl.videoWidth) {
+        : remoteScreenVideoRef.current;
+      const remoteActive = Boolean(
+        remoteScreenActiveRef.current
+        && remoteScreenStreamRef.current?.getVideoTracks().some((t) => t.readyState === "live")
+      );
+      if (!videoEl || !videoEl.srcObject || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
         if (source === "manual") {
           setMediaNotice({ type: "info", text: "Shared screen video is still initializing — try snapshot again in a moment." });
         }
         return null;
+      }
+      if (!isTeacher && !remoteActive) {
+        debugLog("[Snapshot] remote teacher screen track is not active; skipping tick");
+        return null;
+      }
+
+      // Pause when tab is hidden ONLY if capture would fail
+      if (typeof document !== "undefined" && document.hidden) {
+        if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight || videoEl.readyState < 2) {
+          debugLog("[Snapshot] tab is hidden and video is not ready for capture; skipping tick");
+          return null;
+        }
       }
 
       screenSnapshotBusyRef.current = true;
@@ -1919,33 +2406,39 @@ export default function LiveClassroom() {
         const ctx = canvas.getContext("2d");
         ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
 
-        if (source !== "manual") {
+        let signature = null;
+        if (source !== "manual" && snapshotSkipUnchanged) {
           const sample = document.createElement("canvas");
           sample.width = 32;
           sample.height = 18;
           const sampleCtx = sample.getContext("2d");
           sampleCtx.drawImage(videoEl, 0, 0, sample.width, sample.height);
-          const signature = computeFrameSignature(sampleCtx.getImageData(0, 0, sample.width, sample.height).data);
+          signature = computeFrameSignature(sampleCtx.getImageData(0, 0, sample.width, sample.height).data);
           if (framesAreNearlyIdentical(lastScreenSignatureRef.current, signature)) {
             debugLog("[Snapshot] skipping near-identical screen frame");
             return null;
           }
-          lastScreenSignatureRef.current = signature;
         }
 
         const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
         if (!blob) return null;
+        if (signature) lastScreenSignatureRef.current = signature;
 
         const offsetMs = classStartedAtRef.current
           ? Math.max(0, Date.now() - classStartedAtRef.current)
           : null;
         const offset = offsetMs !== null ? Math.round(offsetMs / 1000) : null;
 
+        const clientId = snapshotClientId();
+        const sequence = snapshotSequenceRef.current + 1;
         const fd = new FormData();
         fd.append("file", blob, `snapshot_${Date.now()}.jpg`);
         fd.append("source", "screen");
         fd.append("capture_source", source);
         fd.append("type", "screen");
+        fd.append("client_snapshot_id", clientId);
+        fd.append("sequence", String(sequence));
+        fd.append("capture_role", isTeacher ? "teacher" : "student");
         if (offset !== null) fd.append("offset_seconds", String(offset));
         if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
         if (customLabel) fd.append("label", customLabel);
@@ -1956,6 +2449,11 @@ export default function LiveClassroom() {
           bytes: blob.size,
           count: res?.snapshot_count,
         });
+        if (typeof res?.snapshot?.sequence === "number") {
+          snapshotSequenceRef.current = res.snapshot.sequence;
+        } else if (!res?.duplicate) {
+          snapshotSequenceRef.current = sequence;
+        }
         if (typeof res?.snapshot_count === "number") {
           setSnapshotCount(res.snapshot_count);
         } else {
@@ -1976,7 +2474,7 @@ export default function LiveClassroom() {
         setCapturingSnapshot(false);
       }
     },
-    [isTeacher, liveSessionId, screenSharing, remoteScreenSharing]
+    [isTeacher, liveSessionId, screenSharing, remoteScreenSharing, snapshotClientId, snapshotSkipUnchanged]
   );
 
   const captureWhiteboardSnapshot = useCallback(
@@ -2000,16 +2498,25 @@ export default function LiveClassroom() {
           : null;
         const offset = offsetMs !== null ? Math.round(offsetMs / 1000) : null;
 
+        const clientId = snapshotClientId();
+        const sequence = snapshotSequenceRef.current + 1;
         const fd = new FormData();
         fd.append("file", blob, `whiteboard_${Date.now()}.png`);
         fd.append("source", "whiteboard");
         fd.append("capture_source", source);
         fd.append("type", "whiteboard");
+        fd.append("client_snapshot_id", clientId);
+        fd.append("sequence", String(sequence));
         fd.append("label", "Whiteboard");
         if (offset !== null) fd.append("offset_seconds", String(offset));
         if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
 
         const res = await api.uploadScreenSnapshot(liveSessionId, fd);
+        if (typeof res?.snapshot?.sequence === "number") {
+          snapshotSequenceRef.current = res.snapshot.sequence;
+        } else if (!res?.duplicate) {
+          snapshotSequenceRef.current = sequence;
+        }
         lastWhiteboardStrokeCountRef.current = whiteboard.getStrokeCount();
         debugLog("[Snapshot] whiteboard snapshot saved:", {
           offset_seconds: offset,
@@ -2025,45 +2532,135 @@ export default function LiveClassroom() {
         return null;
       }
     },
-    [isTeacher, liveSessionId]
+    [isTeacher, liveSessionId, snapshotClientId]
   );
 
+  async function handlePresentationUpload(event) {
+    const file = event?.target?.files?.[0];
+    if (!file) return;
+    setUploadingPresentation(true);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const result = await api.uploadPresentation(liveSessionId, fd);
+      setMediaNotice({
+        type: "success",
+        text: `Presentation uploaded (${result.slide_count} ${result.kind === "pdf" ? "pages" : "slides"}). It will be used for AI notes.`,
+      });
+    } catch (err) {
+      console.error("[Presentation] upload failed:", err);
+      setMediaNotice({ type: "error", text: err.message || "Could not upload the presentation." });
+    } finally {
+      setUploadingPresentation(false);
+      if (presentationInputRef.current) presentationInputRef.current.value = "";
+    }
+  }
+
   useEffect(() => {
-    if (!isTeacher) return undefined;
-    if (!screenSharing && !remoteScreenSharing) {
+    if (!sessionIsLive) {
+      clearSnapshotTimers();
+      return undefined;
+    }
+    const canCaptureTeacherScreen = isTeacher && (screenSharing || remoteScreenSharing);
+    const canCaptureRemoteScreen = !isTeacher && remoteScreenSharing;
+    if (!canCaptureTeacherScreen && !canCaptureRemoteScreen) {
       clearSnapshotTimers();
       return undefined;
     }
     clearSnapshotTimers();
     lastScreenSignatureRef.current = null;
+    lastIncomingSnapshotAtRef.current = 0;
+    let cancelled = false;
+
+    const shouldCaptureTick = () => {
+      if (isTeacher) return true;
+      return Date.now() - lastIncomingSnapshotAtRef.current > 15000;
+    };
+
+    // Initial capture shortly after sharing starts
     snapshotInitialTimerRef.current = setTimeout(() => {
-      captureScreenSnapshot("auto", "Screen Share Snapshot");
+      if (!cancelled && shouldCaptureTick()) {
+        captureScreenSnapshot("auto", isTeacher ? "Screen Share Snapshot" : "Shared Screen Snapshot");
+      }
     }, 1500);
-    snapshotTimerRef.current = setInterval(() => {
-      captureScreenSnapshot("auto", "Screen Share Snapshot");
-    }, snapshotIntervalMs);
-    return () => clearSnapshotTimers();
-  }, [isTeacher, screenSharing, remoteScreenSharing, captureScreenSnapshot, snapshotIntervalMs]);
+
+    // Drift-free recursive scheduler aligned to elapsed time
+    const startTime = Date.now();
+    let tickCount = 0;
+
+    const scheduleNextTick = () => {
+      if (cancelled) return;
+      tickCount += 1;
+      const targetTime = startTime + tickCount * snapshotIntervalMs;
+      const delay = Math.max(0, targetTime - Date.now());
+
+      snapshotTimerRef.current = setTimeout(async () => {
+        if (cancelled) return;
+        try {
+          if (shouldCaptureTick()) {
+            await captureScreenSnapshot("auto", "Screen Share Snapshot");
+          }
+        } catch (err) {
+          console.error("[Snapshot] error during scheduled screen capture:", err);
+        }
+        scheduleNextTick();
+      }, delay);
+    };
+
+    scheduleNextTick();
+
+    return () => {
+      cancelled = true;
+      clearSnapshotTimers();
+    };
+  }, [isTeacher, sessionIsLive, screenSharing, remoteScreenSharing, captureScreenSnapshot, snapshotIntervalMs]);
 
   useEffect(() => {
     if (!isTeacher || !sessionIsLive) {
       if (whiteboardTimerRef.current) {
-        clearInterval(whiteboardTimerRef.current);
+        clearTimeout(whiteboardTimerRef.current);
         whiteboardTimerRef.current = null;
       }
       return undefined;
     }
-    whiteboardTimerRef.current = setInterval(() => {
-      const whiteboard = whiteboardRef.current;
-      if (!whiteboard) return;
-      const strokeCount = whiteboard.getStrokeCount();
-      if (strokeCount > 0 && strokeCount !== lastWhiteboardStrokeCountRef.current) {
-        captureWhiteboardSnapshot("auto");
-      }
-    }, snapshotIntervalMs);
+    if (whiteboardTimerRef.current) {
+      clearTimeout(whiteboardTimerRef.current);
+      whiteboardTimerRef.current = null;
+    }
+    let cancelled = false;
+    const startTime = Date.now();
+    let tickCount = 0;
+
+    // Drift-free whiteboard capture on the exact same snapshot cadence
+    const scheduleNextWbTick = () => {
+      if (cancelled) return;
+      tickCount += 1;
+      const targetTime = startTime + tickCount * snapshotIntervalMs;
+      const delay = Math.max(0, targetTime - Date.now());
+
+      whiteboardTimerRef.current = setTimeout(async () => {
+        if (cancelled) return;
+        try {
+          const whiteboard = whiteboardRef.current;
+          if (whiteboard) {
+            const strokeCount = whiteboard.getStrokeCount();
+            if (strokeCount > 0 && strokeCount !== lastWhiteboardStrokeCountRef.current) {
+              await captureWhiteboardSnapshot("auto");
+            }
+          }
+        } catch (err) {
+          console.error("[Snapshot] error during scheduled whiteboard capture:", err);
+        }
+        scheduleNextWbTick();
+      }, delay);
+    };
+
+    scheduleNextWbTick();
+
     return () => {
+      cancelled = true;
       if (whiteboardTimerRef.current) {
-        clearInterval(whiteboardTimerRef.current);
+        clearTimeout(whiteboardTimerRef.current);
         whiteboardTimerRef.current = null;
       }
     };
@@ -2213,6 +2810,7 @@ export default function LiveClassroom() {
         setMediaNotice({ type: "success", text: "Session recording stopped and saved." });
       }
     } else {
+      resumeAudioContext();
       const ok = await startRecording();
       if (ok) {
         setMediaNotice({ type: "info", text: "Recording started (mixed classroom audio: microphone, participant, and shared screen)." });
@@ -2248,6 +2846,7 @@ export default function LiveClassroom() {
   async function handleStartClass() {
     if (!session || !isTeacher) return;
     try {
+      resumeAudioContext();
       await api.updateLiveSessionStatus(liveSessionId, "live");
       if (!classStartedAtRef.current) classStartedAtRef.current = Date.now();
       setSession((s) => (s ? { ...s, status: "live" } : s));
@@ -2272,7 +2871,7 @@ export default function LiveClassroom() {
     setMediaNotice({ type: "info", text: "Saving recording..." });
     clearSnapshotTimers();
     if (whiteboardTimerRef.current) {
-      clearInterval(whiteboardTimerRef.current);
+      clearTimeout(whiteboardTimerRef.current);
       whiteboardTimerRef.current = null;
     }
     sessionEndedRef.current = true;
@@ -2294,6 +2893,15 @@ export default function LiveClassroom() {
         }
       } catch (wbErr) {
         console.error("[Snapshot] final whiteboard capture failed:", wbErr);
+      }
+
+      try {
+        if (screenSharing || remoteScreenSharing) {
+          const screenResult = await captureScreenSnapshot("auto", "Final Screen Share Snapshot");
+          if (screenResult) debugLog("[Snapshot] final screen snapshot uploaded before ending class");
+        }
+      } catch (screenErr) {
+        console.error("[Snapshot] final screen capture failed:", screenErr);
       }
 
       await api.updateLiveSessionStatus(liveSessionId, "completed");
@@ -2402,29 +3010,46 @@ export default function LiveClassroom() {
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1 rounded-full bg-rose-100 dark:bg-rose-900/40 text-rose-700 dark:text-rose-300">
                 <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
                 {isRecording
-                  ? `REC ${formatRecordingDuration(recordingDuration)}`
+                  ? `REC ${formatRecordingDuration(recordingDuration)} • ${recordingMode === "audio_fallback" ? "Audio only (fallback)" : "Video + Audio"}`
                   : "Recording"}
               </span>
             )}
-            {isTeacher && isRecording && (
+            {inCall && (
               <span
                 className="inline-flex items-center gap-2 text-[10px] font-medium px-2 py-1 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
-                title={`Mic ${Math.round(audioLevels.mic * 100)}%, tab ${Math.round(audioLevels.tab * 100)}%`}
+                title={`Mic ${Math.round(micLevel * 100)}%, tab ${Math.round(tabLevel * 100)}%`}
               >
-                <span>Mic</span>
+                <span className="flex items-center gap-1">
+                  <span>Mic</span>
+                  {audioMuted && <span className="text-[9px] text-rose-500 font-semibold">(muted)</span>}
+                </span>
                 <span className="h-1.5 w-10 overflow-hidden rounded-full bg-stone-300 dark:bg-stone-600">
                   <span
-                    className="block h-full rounded-full bg-mint-500 transition-[width] duration-150"
-                    style={{ width: `${Math.round(audioLevels.mic * 100)}%` }}
+                    className={`block h-full rounded-full transition-[width] duration-150 ${
+                      audioMuted ? "bg-rose-400" : "bg-mint-500"
+                    }`}
+                    style={{ width: `${audioMuted ? 0 : Math.round(micLevel * 100)}%` }}
                   />
                 </span>
-                <span>Tab</span>
-                <span className="h-1.5 w-10 overflow-hidden rounded-full bg-stone-300 dark:bg-stone-600">
-                  <span
-                    className="block h-full rounded-full bg-brand-500 transition-[width] duration-150"
-                    style={{ width: `${Math.round(audioLevels.tab * 100)}%` }}
-                  />
-                </span>
+                {(screenSharing || isRecording || tabLevel > 0) && (
+                  <>
+                    <span>Tab</span>
+                    <span className="h-1.5 w-10 overflow-hidden rounded-full bg-stone-300 dark:bg-stone-600">
+                      <span
+                        className="block h-full rounded-full bg-brand-500 transition-[width] duration-150"
+                        style={{ width: `${Math.round(tabLevel * 100)}%` }}
+                      />
+                    </span>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setTestMicModalOpen(true)}
+                  title="Test & Configure Microphone"
+                  className="hover:text-brand-500 transition ml-0.5 text-stone-400 hover:text-stone-700 dark:hover:text-stone-200"
+                >
+                  <Sliders size={12} />
+                </button>
               </span>
             )}
             {recordingStatus === "uploading" && (
@@ -2438,11 +3063,12 @@ export default function LiveClassroom() {
                 Reconnecting...
               </span>
             )}
-            {snapshotCount > 0 && (
-              <span className="text-xs font-medium px-2.5 py-1 rounded-full bg-brand-50 dark:bg-brand-900/30 text-brand-700 dark:text-brand-300">
-                Snapshots: {snapshotCount}
-              </span>
-            )}
+            <span
+              data-testid="snapshot-capture-status"
+              className="text-xs font-medium px-2.5 py-1 rounded-full bg-stone-100 dark:bg-stone-800 text-stone-600 dark:text-stone-300"
+            >
+              {snapshotStatus} &middot; {snapshotCount}
+            </span>
             <span className="hidden sm:inline text-xs text-stone-400 dark:text-stone-500">
               with {session.other_user?.name}
             </span>
@@ -2451,7 +3077,7 @@ export default function LiveClassroom() {
             <button
               type="button"
               onClick={() => setDebugOpen((open) => !open)}
-              className="lg:hidden text-xs font-medium px-3 py-1.5 rounded-lg border border-stone-300 dark:border-stone-600 text-stone-600 dark:text-stone-300"
+              className="text-xs font-medium px-3 py-1.5 rounded-lg border border-stone-300 dark:border-stone-600 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-800 transition"
             >
               {debugOpen ? "Hide Debug" : "Debug"}
             </button>
@@ -2482,6 +3108,28 @@ export default function LiveClassroom() {
             </Link>
           </div>
         </div>
+
+        {isTeacher && isRecording && isTabHidden && (
+          <div className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs border bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+            <AlertCircle size={15} className="shrink-0" />
+            <span>Keep this tab visible while recording for best quality</span>
+          </div>
+        )}
+
+        {recordingWarning && (
+          <div className="flex items-center justify-between gap-2 px-4 py-2.5 rounded-xl text-xs border bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300">
+            <div className="flex items-center gap-2">
+              <AlertCircle size={15} className="shrink-0" />
+              <span>{recordingWarning}</span>
+            </div>
+            <button
+              onClick={clearRecordingWarning}
+              className="font-medium opacity-75 hover:opacity-100"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {(mediaNotice || recordingError) && (
           <div
@@ -2519,24 +3167,43 @@ export default function LiveClassroom() {
         )}
 
         {debugOpen && (
-          <div className="lg:hidden fixed top-16 right-3 z-[70] w-64 rounded-xl border border-stone-300 bg-white/95 p-3 text-[11px] shadow-xl backdrop-blur dark:border-stone-600 dark:bg-stone-900/95 dark:text-stone-200">
-            <div className="mb-1.5 flex items-center justify-between font-semibold">
-              <span>WebRTC Debug</span>
-              <button type="button" onClick={() => setDebugOpen(false)} className="text-stone-400">
+          <div className="fixed top-16 right-3 z-[70] w-72 max-h-[85vh] overflow-y-auto rounded-xl border border-stone-300 bg-white/95 p-3 text-[11px] shadow-xl backdrop-blur dark:border-stone-600 dark:bg-stone-900/95 dark:text-stone-200">
+            <div className="mb-1.5 flex items-center justify-between font-semibold border-b border-stone-200 dark:border-stone-700 pb-1">
+              <span>WebRTC & Audio Debug</span>
+              <button type="button" onClick={() => setDebugOpen(false)} className="text-stone-400 hover:text-stone-600 dark:hover:text-stone-200">
                 Close
               </button>
             </div>
-            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5">
+            <dl className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1">
               <dt className="text-stone-500 dark:text-stone-400">Secure</dt>
               <dd>{String(debugInfo.secure)}</dd>
               <dt className="text-stone-500 dark:text-stone-400">mediaDevices</dt>
               <dd>{String(debugInfo.mediaDevices)}</dd>
-              <dt className="text-stone-500 dark:text-stone-400">WebRTC</dt>
-              <dd>{String(debugInfo.webrtc)}</dd>
               <dt className="text-stone-500 dark:text-stone-400">In call</dt>
               <dd>{String(debugInfo.inCall)}</dd>
-              <dt className="text-stone-500 dark:text-stone-400">PC</dt>
-              <dd>{String(debugInfo.pc)}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">AudioContext</dt>
+              <dd>{sharedAudioCtxRef.current?.state || "none"}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Mic track</dt>
+              <dd className="truncate">
+                {(() => {
+                  const t = localStreamRef.current?.getAudioTracks?.()[0];
+                  if (!t) return "none";
+                  return `${t.readyState}, ${t.enabled ? "enabled" : "muted"}, ${t.muted ? "OS-MUTED" : "active"}`;
+                })()}
+              </dd>
+              <dt className="text-stone-500 dark:text-stone-400">Mic level</dt>
+              <dd>{Math.round(micLevel * 100)}%</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Audio sender</dt>
+              <dd>{pcRef.current ? hasAudioSender(pcRef.current) ? "Active (live)" : "None" : "No PC"}</dd>
+              <dt className="text-stone-500 dark:text-stone-400">Remote audio</dt>
+              <dd>
+                {remoteAudioStream?.getAudioTracks().length || 0} track(s)
+                {audioPlayBlocked && " (BLOCKED)"}
+              </dd>
+              <dt className="text-stone-500 dark:text-stone-400">RTP Audio</dt>
+              <dd className="font-mono text-[10px]">
+                ↑{Math.round(audioStats.bytesSent / 1024)}KB ↓{Math.round(audioStats.bytesReceived / 1024)}KB
+              </dd>
               <dt className="text-stone-500 dark:text-stone-400">Signaling</dt>
               <dd>{debugInfo.signaling}</dd>
               <dt className="text-stone-500 dark:text-stone-400">ICE</dt>
@@ -2571,7 +3238,12 @@ export default function LiveClassroom() {
               }`}
               style={{ touchAction: showScreenMain && zoom > 1 ? "none" : "manipulation" }}
             >
-              <audio ref={attachRemoteAudio} autoPlay playsInline />
+              <RemoteAudio
+                stream={remoteAudioStream}
+                version={remoteAudioVersion}
+                audioRef={remoteAudioRef}
+                onBlockedChange={setAudioPlayBlocked}
+              />
 
               {!inCall ? (
                 <div className="flex flex-col items-center justify-center gap-3 h-full py-8 px-4 text-center">
@@ -2748,6 +3420,15 @@ export default function LiveClassroom() {
                       {audioMuted ? <MicOff size={16} /> : <Mic size={16} />}
                     </button>
                     <button
+                      type="button"
+                      onClick={() => setTestMicModalOpen(true)}
+                      title="Test & Configure Microphone"
+                      className="rounded-xl px-2.5 py-1.5 text-xs transition flex items-center gap-1 bg-white/20 hover:bg-white/30 text-white"
+                    >
+                      <Sliders size={16} />
+                      <span className="hidden md:inline">Test Mic</span>
+                    </button>
+                    <button
                       onClick={toggleVideo}
                       title={videoMuted ? "Turn camera on" : "Turn camera off"}
                       className={`rounded-xl px-2.5 py-1.5 text-xs transition flex items-center gap-1 ${
@@ -2792,6 +3473,27 @@ export default function LiveClassroom() {
                         </span>
                       </button>
                     )}
+                    {isTeacher && (
+                      <button
+                        type="button"
+                        onClick={() => presentationInputRef.current?.click()}
+                        disabled={uploadingPresentation}
+                        title="Upload the PPTX/PDF so AI notes use the exact slide content"
+                        className="rounded-xl px-2.5 py-1.5 text-xs transition font-medium flex items-center gap-1.5 bg-white/20 hover:bg-white/30 text-white disabled:opacity-60"
+                      >
+                        <FileText size={16} />
+                        <span className="hidden sm:inline">
+                          {uploadingPresentation ? "Uploading..." : "Upload Slides"}
+                        </span>
+                      </button>
+                    )}
+                    <input
+                      ref={presentationInputRef}
+                      type="file"
+                      accept=".pptx,.pdf"
+                      className="hidden"
+                      onChange={handlePresentationUpload}
+                    />
                     {isTeacher && (
                       <button
                         onClick={handleToggleRecording}
@@ -2951,6 +3653,41 @@ export default function LiveClassroom() {
             </div>
           </div>
         </div>
+
+        {/* Stale mic watchdog floating banner */}
+        {micSilentWarning && !testMicModalOpen && (
+          <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 bg-amber-500 text-stone-900 font-semibold text-xs px-4 py-2.5 rounded-xl shadow-xl flex items-center gap-3 animate-fade-in border border-amber-600">
+            <AlertCircle size={16} className="shrink-0" />
+            <span>We can't hear you. Check your microphone.</span>
+            <button
+              type="button"
+              onClick={() => setTestMicModalOpen(true)}
+              className="bg-stone-900 text-white px-2.5 py-1 rounded-lg hover:bg-stone-800 transition font-medium shadow"
+            >
+              Test Microphone
+            </button>
+            <button
+              type="button"
+              onClick={() => setMicSilentWarning(false)}
+              className="text-stone-900/70 hover:text-stone-900 ml-1"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
+
+        {/* Test Microphone Diagnostic Modal */}
+        <TestMicrophoneModal
+          open={testMicModalOpen}
+          onClose={() => setTestMicModalOpen(false)}
+          inCall={inCall}
+          audioMuted={audioMuted}
+          micLevel={micLevel}
+          selectedAudioDeviceId={selectedAudioDeviceId}
+          onSelectDevice={switchAudioDevice}
+          localTrack={localStreamRef.current?.getAudioTracks?.()[0]}
+          audioContextState={sharedAudioCtxRef.current?.state}
+        />
       </div>
   );
 }

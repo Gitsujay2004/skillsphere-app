@@ -7,6 +7,7 @@ import uuid
 
 import httpx
 
+import pytest
 from app.core.config import settings
 from app.core.security import create_access_token, hash_password
 from app.main import app
@@ -16,6 +17,11 @@ from app.models.user import TeachingSkill, User
 import app.routes.live_sessions as live_sessions_route
 from app.services import local_notes
 from tests.conftest import run
+
+
+@pytest.fixture(autouse=True)
+def _enable_audio_for_phase3_tests(monkeypatch):
+    monkeypatch.setattr(settings, "notes_use_audio", True)
 
 
 async def _user(first_name: str, teaching: list[str] | None = None) -> User:
@@ -378,6 +384,12 @@ def test_stuck_notes_jobs_are_recovered():
 
 def test_stale_live_reconcile_skips_connected_teacher(monkeypatch):
     async def _case():
+        await LiveSession.get_motor_collection().delete_many(
+            {
+                "status": "live",
+                "class_started_at": {"$lt": datetime.utcnow() - timedelta(minutes=2)},
+            }
+        )
         teacher = await _user("StaleTeacher", ["Python"])
         learner = await _user("StaleLearner")
         old = datetime.utcnow() - timedelta(minutes=30)

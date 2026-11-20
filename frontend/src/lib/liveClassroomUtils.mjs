@@ -200,6 +200,54 @@ export function computeAspectFitRect(srcWidth, srcHeight, dstX, dstY, dstWidth, 
 }
 
 /**
+ * Compute the destination rectangle for a picture-in-picture overlay in the corner.
+ * Defaults to bottom-right with standard margins and clamps cleanly to canvas bounds.
+ */
+export function computePipRect(
+  canvasWidth,
+  canvasHeight,
+  pipWidth = 280,
+  pipHeight = 158,
+  margin = 20,
+  position = "bottom-right"
+) {
+  const cw = Math.max(1, canvasWidth || 1280);
+  const ch = Math.max(1, canvasHeight || 720);
+  const w = Math.min(pipWidth, Math.max(1, cw - margin * 2));
+  const h = Math.min(pipHeight, Math.max(1, ch - margin * 2));
+
+  let x = cw - w - margin;
+  let y = ch - h - margin;
+
+  if (position === "bottom-left") {
+    x = margin;
+    y = ch - h - margin;
+  } else if (position === "top-right") {
+    x = cw - w - margin;
+    y = margin;
+  } else if (position === "top-left") {
+    x = margin;
+    y = margin;
+  }
+
+  return { x: Math.max(0, x), y: Math.max(0, y), width: w, height: h };
+}
+
+/**
+ * Estimate the recording data rate in MB per minute given video and audio bitrates.
+ */
+export function estimateRecordingBitrate(videoBps = 800000, audioBps = 64000) {
+  const totalBps = (Number(videoBps) || 0) + (Number(audioBps) || 0);
+  const bytesPerSecond = totalBps / 8;
+  const mbPerMinute = (bytesPerSecond * 60) / (1024 * 1024);
+  return {
+    totalBps,
+    bytesPerSecond,
+    mbPerMinute: Number(mbPerMinute.toFixed(2)),
+  };
+}
+
+/**
  * Format elapsed recording seconds cleanly as MM:SS or HH:MM:SS.
  */
 export function formatRecordingDuration(totalSeconds) {
@@ -255,3 +303,215 @@ export function stepZoom(current, direction, step = 0.75, min = 1, max = 4) {
   const base = Number.isFinite(Number(current)) ? Number(current) : min;
   return clampZoom(base + (direction >= 0 ? step : -step), min, max);
 }
+
+/**
+ * Calculate the root-mean-square (RMS) level from a time-domain byte buffer
+ * (Uint8Array values 0-255 centered around 128) scaled into [0, 1].
+ */
+export function computeRmsLevel(dataArray, scale = 4.0) {
+  if (!dataArray || dataArray.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < dataArray.length; i += 1) {
+    const v = (dataArray[i] - 128) / 128;
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / dataArray.length);
+  return Math.min(1, Math.max(0, rms * scale));
+}
+
+/**
+ * Map browser DOMException error names and messages from getUserMedia / getDisplayMedia
+ * to clear, actionable guidance for learners and teachers.
+ */
+export function mapMediaErrorToMessage(err) {
+  if (!err) return "Unknown media error.";
+  const name = typeof err === "string" ? err : err.name || "";
+  const msg = typeof err === "object" ? err.message || "" : "";
+
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+    return "Microphone/camera access was denied. Please allow microphone access in your browser address bar.";
+  }
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "No microphone or camera was detected. Please connect an audio input device.";
+  }
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "Microphone is in use by another application or browser tab (e.g., ChatGPT voice, Zoom, or another browser window).";
+  }
+  if (name === "OverconstrainedError") {
+    return "The selected audio device does not support the requested audio settings.";
+  }
+  if (name === "AbortError") {
+    return "Media device request was aborted.";
+  }
+  if (name === "SecurityError") {
+    return "Media capture requires a secure context (HTTPS or localhost).";
+  }
+  return msg || `Could not access media devices (${name || "Unknown error"}).`;
+}
+
+/**
+ * Check whether an RTCPeerConnection has an active, live audio sender.
+ */
+export function hasAudioSender(pc) {
+  if (!pc || typeof pc.getSenders !== "function") return false;
+  try {
+    const senders = pc.getSenders();
+    return senders.some(
+      (s) => s.track && s.track.kind === "audio" && s.track.readyState === "live"
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure helper to safely attach a track to a MediaStream without duplicate tracks.
+ * Returns true if track was added, false if already present or invalid.
+ */
+export function mergeRemoteStreams(stream, newTrack) {
+  if (!stream || !newTrack) return false;
+  const existingTracks = newTrack.kind === "audio" ? stream.getAudioTracks() : stream.getVideoTracks();
+  if (existingTracks.some((t) => t.id === newTrack.id)) {
+    return false;
+  }
+  stream.addTrack(newTrack);
+  return true;
+}
+
+/**
+ * Construct standard audio and video constraints with echo cancellation,
+ * noise suppression, auto-gain control, and optional device selection.
+ */
+export function buildMediaConstraints({
+  audioDeviceId,
+  videoDeviceId,
+  audioOnly = false,
+  videoOnly = false,
+} = {}) {
+  const audio = videoOnly
+    ? false
+    : {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        ...(audioDeviceId ? { deviceId: { exact: audioDeviceId } } : {}),
+      };
+  const video = audioOnly
+    ? false
+    : {
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        ...(videoDeviceId ? { deviceId: { exact: videoDeviceId } } : {}),
+      };
+  return { audio, video };
+}
+
+/**
+ * Multi-stage media stream acquisition helper:
+ * 1. Tries audio + video with high-quality audio processing constraints.
+ * 2. If camera fails (NotFoundError, NotReadableError, OverconstrainedError), falls back to audio-only.
+ * 3. If audio fails with contention (NotReadableError e.g. ChatGPT tab), falls back to video-only with warning.
+ * Returns { stream, audioTrack, videoTrack, stage, error, warning }.
+ */
+export async function acquireMediaStream({
+  mediaDevices = typeof navigator !== "undefined" ? navigator.mediaDevices : null,
+  audioDeviceId,
+  videoDeviceId,
+  audioOnly = false,
+  videoOnly = false,
+} = {}) {
+  if (!mediaDevices || typeof mediaDevices.getUserMedia !== "function") {
+    return {
+      stream: null,
+      audioTrack: null,
+      videoTrack: null,
+      stage: "unsupported",
+      error: new Error("getUserMedia is not supported in this browser or context."),
+      warning: "Media devices unavailable in this browser context (requires HTTPS or localhost).",
+    };
+  }
+
+  const initialConstraints = buildMediaConstraints({
+    audioDeviceId,
+    videoDeviceId,
+    audioOnly,
+    videoOnly,
+  });
+
+  try {
+    const stream = await mediaDevices.getUserMedia(initialConstraints);
+    return {
+      stream,
+      audioTrack: stream.getAudioTracks()[0] || null,
+      videoTrack: stream.getVideoTracks()[0] || null,
+      stage: audioOnly ? "audio-only" : videoOnly ? "video-only" : "full",
+      error: null,
+      warning: null,
+    };
+  } catch (firstErr) {
+    if (audioOnly || videoOnly) {
+      return {
+        stream: null,
+        audioTrack: null,
+        videoTrack: null,
+        stage: "failed",
+        error: firstErr,
+        warning: mapMediaErrorToMessage(firstErr),
+      };
+    }
+
+    // Stage 2: Camera missing/busy -> fallback to audio-only
+    if (
+      firstErr.name === "NotFoundError" ||
+      firstErr.name === "OverconstrainedError" ||
+      firstErr.name === "NotReadableError"
+    ) {
+      try {
+        const audioOnlyConstraints = buildMediaConstraints({ audioDeviceId, audioOnly: true });
+        const audioStream = await mediaDevices.getUserMedia(audioOnlyConstraints);
+        return {
+          stream: audioStream,
+          audioTrack: audioStream.getAudioTracks()[0] || null,
+          videoTrack: null,
+          stage: "audio-only",
+          error: null,
+          warning: "No camera detected — connected with microphone audio only.",
+        };
+      } catch (audioErr) {
+        // Stage 3: Audio contention (NotReadableError) -> fallback to video-only
+        if (audioErr.name === "NotReadableError" || firstErr.name === "NotReadableError") {
+          try {
+            const videoOnlyConstraints = buildMediaConstraints({ videoDeviceId, videoOnly: true });
+            const videoStream = await mediaDevices.getUserMedia(videoOnlyConstraints);
+            return {
+              stream: videoStream,
+              audioTrack: null,
+              videoTrack: videoStream.getVideoTracks()[0] || null,
+              stage: "video-only",
+              error: audioErr,
+              warning: "Microphone is in use by another tab or app (e.g. ChatGPT voice) — connected with camera only.",
+            };
+          } catch {}
+        }
+        return {
+          stream: null,
+          audioTrack: null,
+          videoTrack: null,
+          stage: "failed",
+          error: audioErr,
+          warning: mapMediaErrorToMessage(audioErr),
+        };
+      }
+    }
+
+    return {
+      stream: null,
+      audioTrack: null,
+      videoTrack: null,
+      stage: "failed",
+      error: firstErr,
+      warning: mapMediaErrorToMessage(firstErr),
+    };
+  }
+}
+

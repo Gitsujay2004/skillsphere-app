@@ -402,7 +402,15 @@ export default function Profile() {
       fd.append("resume", file);
       await api.uploadResume(fd);
       const freshUser = await refreshUser();
-      setProfile((prev) => ({ ...prev, resume_url: freshUser.resume_url }));
+      setProfile((prev) => ({
+        ...prev,
+        resume_url: freshUser.resume_url,
+        resume_id: freshUser.resume_id,
+        resume_filename: freshUser.resume_filename,
+        resume_content_hash: freshUser.resume_content_hash,
+        resume_analysis: freshUser.resume_analysis ?? null,
+        resume_analysis_updated_at: freshUser.resume_analysis_updated_at ?? null,
+      }));
       setResumeFile(null);
     } catch (err) { setResumeError(err.message); } finally { setResumeUploading(false); }
   }
@@ -413,7 +421,15 @@ export default function Profile() {
     try {
       await api.removeResume();
       const freshUser = await refreshUser();
-      setProfile((prev) => ({ ...prev, resume_url: null, resume_analysis: null }));
+      setProfile((prev) => ({
+        ...prev,
+        resume_url: null,
+        resume_id: null,
+        resume_filename: null,
+        resume_content_hash: null,
+        resume_analysis: null,
+        resume_analysis_updated_at: null,
+      }));
     } catch (err) { setResumeError(err.message); } finally { setResumeUploading(false); }
   }
 

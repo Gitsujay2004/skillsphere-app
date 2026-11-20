@@ -13,9 +13,11 @@ export default function NotesDownloadButton({
   const {
     buttonState,
     retrying,
+    cancelling,
     errorMessage,
     download,
     retry,
+    cancel,
   } = useNotesDownload(liveSessionId, { enabled, skill });
 
   const message = buttonState.message || errorMessage;
@@ -45,10 +47,25 @@ export default function NotesDownloadButton({
           Retry Notes
         </Button>
       )}
+      {buttonState.showCancel && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="w-full text-stone-600 dark:text-stone-300"
+          loading={cancelling}
+          onClick={cancel}
+        >
+          Cancel Generation
+        </Button>
+      )}
       {showMessage && message && (
         <p
           aria-live="polite"
-          className="text-xs text-rose-600 dark:text-rose-400"
+          className={`text-xs ${
+            buttonState.state === "failed" || (errorMessage && !buttonState.message)
+              ? "text-rose-600 dark:text-rose-400"
+              : "text-slate-500 dark:text-slate-400"
+          }`}
         >
           {message}
         </p>

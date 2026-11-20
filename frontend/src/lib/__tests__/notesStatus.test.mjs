@@ -60,8 +60,52 @@ test("maps useful API errors", () => {
 });
 
 test("labels known notes stages", () => {
+  assert.equal(notesStageLabel("preparing", "processing"), "Preparing");
+  assert.equal(notesStageLabel("reading_slides", "processing"), "Reading slides");
   assert.equal(notesStageLabel("transcribing", "processing"), "Transcribing");
-  assert.equal(notesStageLabel("ocr", "processing"), "Reading screen");
+  assert.equal(notesStageLabel("ocr", "processing"), "Reading slides");
+  assert.equal(notesStageLabel("reading_screen", "processing"), "Reading slides");
+  assert.equal(notesStageLabel("reading_whiteboard", "processing"), "Reading slides");
+  assert.equal(notesStageLabel("comparing", "processing"), "Comparing with plan");
   assert.equal(notesStageLabel("summarizing", "processing"), "Summarizing");
   assert.equal(notesStageLabel("rendering", "processing"), "Building PDF");
+  assert.equal(notesStageLabel("building_pdf", "processing"), "Building PDF");
+});
+
+test("handles not_available status correctly", () => {
+  const state = getNotesButtonState({ status: "not_available" });
+  assert.equal(state.state, "not_available");
+  assert.equal(state.disabled, true);
+  assert.equal(state.showSpinner, false);
+  assert.equal(state.label, "No notes available for this class");
+  assert.equal(shouldPollNotes({ status: "not_available" }), false);
+});
+
+test("supports progressive quick notes download while processing", () => {
+  const quickState = getNotesButtonState({
+    status: "processing",
+    stage: "summarizing",
+    has_notes: true,
+    quality: "quick",
+  });
+  assert.equal(quickState.state, "quick_available");
+  assert.equal(quickState.disabled, false);
+  assert.equal(quickState.showSpinner, false);
+  assert.equal(quickState.label, "Download Notes (PDF)");
+  assert.equal(quickState.message, "Improving notes in background...");
+  assert.equal(canDownloadNotes({ status: "processing", has_notes: true }), true);
+});
+
+test("estimates progress percentage per stage", () => {
+  const transcribing = getNotesButtonState({ status: "processing", stage: "transcribing" });
+  assert.equal(transcribing.progress, 30);
+
+  const ocr = getNotesButtonState({ status: "processing", stage: "ocr" });
+  assert.equal(ocr.progress, 50);
+
+  const summarizing = getNotesButtonState({ status: "processing", stage: "summarizing" });
+  assert.equal(summarizing.progress, 75);
+
+  const done = getNotesButtonState({ status: "done" });
+  assert.equal(done.progress, 100);
 });

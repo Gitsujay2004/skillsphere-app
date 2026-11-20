@@ -8,7 +8,7 @@ import { useNotesDownload } from "../hooks/useNotesDownload.js";
 import Card from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
-import { BookOpen, Camera, Download, Lock, Video, X } from "lucide-react";
+import { BookOpen, Camera, Download, Lock, PenLine, Sparkles, Trash2, Video, X } from "lucide-react";
 
 function formatDuration(seconds) {
   if (!seconds || seconds < 0) return "0m";
@@ -16,6 +16,31 @@ function formatDuration(seconds) {
   const m = Math.floor((seconds % 3600) / 60);
   if (h > 0) return `${h}h ${m}m`;
   return `${m}m`;
+}
+
+function linesToArray(value) {
+  return String(value || "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function topicsToText(topics) {
+  return (Array.isArray(topics) ? topics : [])
+    .map((topic) => [topic?.title || "", ...(Array.isArray(topic?.notes) ? topic.notes : []).map((n) => `- ${n}`)].join("\n"))
+    .join("\n\n");
+}
+
+function textToTopics(value) {
+  return String(value || "")
+    .split(/\n\s*\n/)
+    .map((block) => linesToArray(block))
+    .filter((lines) => lines.length > 0)
+    .map((lines) => ({
+      title: lines[0],
+      notes: lines.slice(1).map((line) => line.replace(/^[-*]\s*/, "")),
+      code: [],
+    }));
 }
 
 function engagementColor(score) {
@@ -145,6 +170,10 @@ export default function SessionNotes() {
 
   const [snapshotUrls, setSnapshotUrls] = useState({});
   const [previewSnapshot, setPreviewSnapshot] = useState(null);
+  const [deletingSnapshotId, setDeletingSnapshotId] = useState(null);
+  const [editingNotes, setEditingNotes] = useState(false);
+  const [notesDraft, setNotesDraft] = useState(null);
+  const [savingNotes, setSavingNotes] = useState(false);
   const [recordingUrl, setRecordingUrl] = useState(null);
   const [loadingRecording, setLoadingRecording] = useState(false);
   const [recordingLoadError, setRecordingLoadError] = useState(null);
@@ -164,6 +193,25 @@ export default function SessionNotes() {
     skill: session?.skill || "",
   });
 
+  const stageLabels = {
+    preparing: "Preparing",
+    reading_slides: "Reading slides with Gemini AI",
+    reading_screen: "Reading screen snapshots with Gemini AI",
+    reading_whiteboard: "Reading whiteboard content",
+    comparing: "Comparing with the lesson plan",
+    summarizing: "Processing with Gemini AI",
+    building_pdf: "Generating PDF",
+    rendering: "Generating PDF",
+  };
+  const processingStage = statusData?.stage ? (stageLabels[statusData.stage] || statusData.stage) : null;
+  const snapshotCount = session?.screen_snapshots?.length || 0;
+  const validation = statusData?.content_validation || notes?.content_validation || {};
+  const captureStatus = snapshotCount > 0
+    ? `Screen sharing active · ${snapshotCount} snapshot${snapshotCount === 1 ? "" : "s"}`
+    : session?.screen_share_used
+    ? "Screen sharing active · no snapshots uploaded"
+    : "Waiting for screen sharing";
+
   const loadNotes = useCallback(async () => {
     try {
       const notesData = await api.getSessionNotes(liveSessionId);
@@ -180,7 +228,7 @@ export default function SessionNotes() {
 
   useEffect(() => {
     if (!session) return;
-    if (statusData?.status === "done") {
+    if (statusData?.status === "done" || statusData?.has_notes) {
       loadNotes();
     } else {
       setNotes(null);
@@ -221,16 +269,8 @@ export default function SessionNotes() {
     }
 
     if (sessData?.can_view_recording) {
-      setLoadingRecording(true);
       setRecordingLoadError(null);
-      try {
-        const blob = await api.fetchRecordingBlob(liveSessionId);
-        setRecordingUrl(trackObjectUrl(URL.createObjectURL(blob)));
-      } catch (err) {
-        setRecordingLoadError(err.message || "Could not load session recording.");
-      } finally {
-        setLoadingRecording(false);
-      }
+      setRecordingUrl(api.recordingStreamUrl(liveSessionId));
     } else {
       setRecordingUrl(null);
     }
@@ -252,6 +292,73 @@ export default function SessionNotes() {
 
   async function handleRetryNotes() {
     await retry();
+  }
+
+  function startEditingNotes() {
+    setNotesDraft({
+      summary: notes?.summary || notes?.topic_summary || "",
+      key_concepts: linesToArray(notes?.key_concepts).join("\n"),
+      definitions: linesToArray(notes?.definitions).join("\n"),
+      key_points: linesToArray(notes?.key_points || notes?.revision_points).join("\n"),
+      topics: topicsToText(notes?.topics),
+      formulas_or_code: linesToArray(notes?.formulas_or_code).join("\n"),
+    });
+    setEditingNotes(true);
+  }
+
+  async function handleSaveNotes() {
+    if (!notesDraft) return;
+    setSavingNotes(true);
+    try {
+      const result = await api.updateSessionNotes(liveSessionId, {
+        summary: notesDraft.summary,
+        key_concepts: linesToArray(notesDraft.key_concepts),
+        definitions: linesToArray(notesDraft.definitions),
+        key_points: linesToArray(notesDraft.key_points),
+        topics: textToTopics(notesDraft.topics),
+        formulas_or_code: linesToArray(notesDraft.formulas_or_code),
+      });
+      if (result?.notes) setNotes(result.notes);
+      if (typeof result?.page_count === "number") {
+        setSession((current) => ({ ...current, notes_page_count: result.page_count }));
+      }
+      setEditingNotes(false);
+      setError(null);
+    } catch (err) {
+      setError(err?.message || "Could not save the edited notes.");
+    } finally {
+      setSavingNotes(false);
+    }
+  }
+
+  async function handleDeleteSnapshot(snap) {
+    if (session?.my_role !== "teacher") return;
+    setDeletingSnapshotId(snap.id);
+    try {
+      const result = await api.deleteScreenSnapshot(liveSessionId, snap.id);
+      const removedUrl = snapshotUrls[snap.id];
+      if (removedUrl) {
+        try { URL.revokeObjectURL(removedUrl); } catch {}
+        objectUrlsRef.current = objectUrlsRef.current.filter((url) => url !== removedUrl);
+      }
+      setSnapshotUrls((current) => {
+        const next = { ...current };
+        delete next[snap.id];
+        return next;
+      });
+      setPreviewSnapshot((current) => (current?.id === snap.id ? null : current));
+      setSession((current) => ({
+        ...current,
+        screen_snapshots: (current?.screen_snapshots || []).filter((s) => s.id !== snap.id),
+        snapshot_count: typeof result?.snapshot_count === "number"
+          ? result.snapshot_count
+          : (current?.screen_snapshots || []).length - 1,
+      }));
+    } catch (err) {
+      setError(err?.message || "Could not delete the snapshot.");
+    } finally {
+      setDeletingSnapshotId(null);
+    }
   }
 
   async function handleToggleRecordingAccess() {
@@ -321,6 +428,7 @@ export default function SessionNotes() {
   const discussionLines = notes?.discussion_content || (session.transcript || []).map((t) => `${t.name || "Participant"}: ${t.message || ""}`).filter(Boolean);
   const teacherName = notes?.teacher || (isTeacher ? "You" : session.other_user?.name) || "—";
   const learnerName = notes?.student || (isTeacher ? session.other_user?.name : "You") || "—";
+  const pageCount = session?.notes_page_count || statusData?.page_count || notes?.page_count;
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
@@ -335,6 +443,34 @@ export default function SessionNotes() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {pageCount ? (
+              <span
+                data-testid="notes-page-count"
+                className="inline-flex items-center text-xs font-medium text-stone-600 dark:text-stone-300 bg-stone-100 dark:bg-stone-800 border border-stone-200 dark:border-stone-700 px-2.5 py-1.5 rounded-lg"
+              >
+                Notes: {pageCount} {pageCount === 1 ? "page" : "pages"}
+              </span>
+            ) : null}
+            {notes && !editingNotes && (
+              <button
+                type="button"
+                onClick={startEditingNotes}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-stone-700 dark:text-stone-200 border border-stone-200 dark:border-stone-700 hover:bg-stone-50 dark:hover:bg-stone-800 px-3 py-1.5 rounded-lg transition-colors"
+              >
+                <PenLine size={14} />
+                Edit Notes
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleRetryNotes}
+              disabled={retrying || statusData?.status === "processing" || statusData?.status === "queued"}
+              title="Extract slide content and generate notes with Gemini AI"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800 hover:bg-brand-50 dark:hover:bg-brand-900/20 px-3 py-1.5 rounded-lg disabled:opacity-60"
+            >
+              {retrying ? <Spinner size="sm" /> : <Sparkles size={14} />}
+              {statusData?.status === "done" || statusData?.has_notes ? "Regenerate AI Notes" : "Generate AI Notes"}
+            </button>
             <button
               type="button"
               onClick={download}
@@ -378,6 +514,66 @@ export default function SessionNotes() {
           )}
         </div>
 
+        {/* AI Notes Pipeline Status */}
+        <Card className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Camera size={16} className="text-brand-600 dark:text-brand-400" />
+              <h2 className="text-label">AI Notes Sources</h2>
+            </div>
+            <span data-testid="snapshot-status" className="text-xs font-medium text-stone-500 dark:text-stone-400">
+              {captureStatus}
+            </span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="rounded-lg bg-stone-50 dark:bg-stone-800 p-2.5">
+              <div className="text-stone-500 dark:text-stone-400">Snapshots</div>
+              <div className="font-semibold text-stone-800 dark:text-stone-100">{validation.snapshots_captured ?? snapshotCount}</div>
+            </div>
+            <div className="rounded-lg bg-stone-50 dark:bg-stone-800 p-2.5">
+              <div className="text-stone-500 dark:text-stone-400">Uploaded</div>
+              <div className="font-semibold text-stone-800 dark:text-stone-100">{validation.snapshots_uploaded ?? snapshotCount}</div>
+            </div>
+            <div className="rounded-lg bg-stone-50 dark:bg-stone-800 p-2.5">
+              <div className="text-stone-500 dark:text-stone-400">Source slides</div>
+              <div className="font-semibold text-stone-800 dark:text-stone-100">{validation.source_slides ?? "—"}</div>
+            </div>
+            <div className="rounded-lg bg-stone-50 dark:bg-stone-800 p-2.5">
+              <div className="text-stone-500 dark:text-stone-400">Images analyzed</div>
+              <div className="font-semibold text-stone-800 dark:text-stone-100">{validation.images_analyzed ?? "—"}</div>
+            </div>
+          </div>
+          {processingStage && (
+            <p className="text-xs text-brand-600 dark:text-brand-400">{processingStage}…</p>
+          )}
+          {notes?.content_validation?.has_meaningful_text === false && (
+            <p className="text-xs text-rose-600 dark:text-rose-400">
+              No readable presentation or screen content was extracted. Upload the original PPTX/PDF or capture the shared screen, then generate notes again.
+            </p>
+          )}
+          {snapshotCount > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {(session?.screen_snapshots || []).slice(0, 4).map((snap) => (
+                <div key={snap.id} className="relative">
+                  {snapshotUrls[snap.id] ? (
+                    <img src={snapshotUrls[snap.id]} alt={snap.label || "Snapshot"} className="h-14 w-20 object-cover rounded-md border border-stone-200 dark:border-stone-700" />
+                  ) : null}
+                  {session?.my_role === "teacher" && (
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteSnapshot(snap)}
+                      title="Delete snapshot"
+                      className="absolute -top-1.5 -right-1.5 rounded-full bg-rose-600 text-white p-0.5"
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+
         {/* Attendance & Engagement */}
         <AttendanceEngagementCard session={session} />
 
@@ -388,7 +584,19 @@ export default function SessionNotes() {
               <div className="flex items-center gap-2">
                 <Video size={18} className="text-brand-600 dark:text-brand-400" />
                 <div>
-                  <h2 className="text-label">Session Recording</h2>
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-label">Session Recording</h2>
+                    {session.recording_has_video === false && (
+                      <span className="inline-flex items-center text-[10px] font-semibold px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-300">
+                        Audio only recording
+                      </span>
+                    )}
+                    {session.recording_has_video && (
+                      <span className="inline-flex items-center text-[10px] font-semibold px-2 py-0.5 rounded-full bg-mint-100 dark:bg-mint-900/40 text-mint-800 dark:text-mint-300">
+                        Video + Audio
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-stone-500 dark:text-stone-400">
                     {session.recording_duration_seconds
                       ? `Duration: ${formatRecordingDuration(session.recording_duration_seconds)}`
@@ -428,11 +636,13 @@ export default function SessionNotes() {
                   src={recordingUrl}
                   controls
                   playsInline
+                  preload="metadata"
+                  onError={() => setRecordingLoadError("Failed to play session recording stream.")}
                   className="w-full rounded-xl bg-black max-h-[420px]"
                 />
                 <div className="flex justify-end">
                   <a
-                    href={recordingUrl}
+                    href={api.recordingDownloadUrl(liveSessionId)}
                     download={`SkillSphere_${(session.skill || "Session").replace(/[^\w.-]+/g, "_")}_Recording.webm`}
                     className="inline-flex items-center gap-1.5 text-xs font-medium text-brand-600 dark:text-brand-400 hover:underline"
                   >
@@ -459,7 +669,7 @@ export default function SessionNotes() {
             </h3>
             <p className="text-xs text-stone-500 dark:text-stone-400 max-w-sm mx-auto">
               {buttonState.state === "preparing"
-                ? "The class audio, screen, whiteboard and chat are being turned into study notes. This can take a few minutes."
+                ? "The shared screen, whiteboard, and classroom discussion are being analyzed into structured study notes."
                 : "Session notes will appear here automatically after the class is processed."}
             </p>
           </Card>
@@ -475,8 +685,33 @@ export default function SessionNotes() {
         )}
 
         {/* Session Details (always visible cleanly) */}
-        <Card className="p-5">
-          <h2 className="text-label mb-3">Session Overview</h2>
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-label">Session Overview</h2>
+            {/* Sources Used badges */}
+            {(() => {
+              const src = notes?.sources || statusData?.sources || {};
+              const badges = [];
+              if (src.screen) badges.push({ label: "Shared Screen", color: "bg-blue-50 text-blue-700 dark:bg-blue-900/30 dark:text-blue-300" });
+              if (src.whiteboard) badges.push({ label: "Whiteboard", color: "bg-purple-50 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300" });
+              if (src.chat) badges.push({ label: "Class Chat", color: "bg-stone-100 text-stone-700 dark:bg-stone-800 dark:text-stone-300" });
+              if (src.audio) {
+                badges.push({ label: "Audio Transcript", color: "bg-teal-50 text-teal-700 dark:bg-teal-900/30 dark:text-teal-300" });
+              } else {
+                badges.push({ label: "Audio Not Used", color: "bg-amber-50 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300" });
+              }
+              return (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] text-stone-400 dark:text-stone-500 uppercase font-semibold mr-1">Sources:</span>
+                  {badges.map((b, i) => (
+                    <span key={i} className={`text-[10px] font-medium px-2 py-0.5 rounded-full ${b.color}`}>
+                      {b.label}
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
+          </div>
           <dl className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
               <dt className="text-[10px] font-medium text-stone-400 dark:text-stone-500 uppercase mb-1">Date</dt>
@@ -502,8 +737,134 @@ export default function SessionNotes() {
           </dl>
         </Card>
 
+        {editingNotes && notesDraft && (
+          <Card className="p-5 space-y-4 border-brand-200 dark:border-brand-800">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-label">Edit Generated Notes</h2>
+              <p className="text-[11px] text-stone-500 dark:text-stone-400">The PDF is regenerated when you save.</p>
+            </div>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Summary</span>
+              <textarea
+                value={notesDraft.summary}
+                onChange={(e) => setNotesDraft((d) => ({ ...d, summary: e.target.value }))}
+                rows={3}
+                className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+              />
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Key Concepts (one per line)</span>
+                <textarea
+                  value={notesDraft.key_concepts}
+                  onChange={(e) => setNotesDraft((d) => ({ ...d, key_concepts: e.target.value }))}
+                  rows={5}
+                  className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Definitions (one per line)</span>
+                <textarea
+                  value={notesDraft.definitions}
+                  onChange={(e) => setNotesDraft((d) => ({ ...d, definitions: e.target.value }))}
+                  rows={5}
+                  className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+                />
+              </label>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Key Points (one per line)</span>
+                <textarea
+                  value={notesDraft.key_points}
+                  onChange={(e) => setNotesDraft((d) => ({ ...d, key_points: e.target.value }))}
+                  rows={5}
+                  className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+                />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Code &amp; Formulas (one per line)</span>
+                <textarea
+                  value={notesDraft.formulas_or_code}
+                  onChange={(e) => setNotesDraft((d) => ({ ...d, formulas_or_code: e.target.value }))}
+                  rows={5}
+                  className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+                />
+              </label>
+            </div>
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-stone-700 dark:text-stone-300">Topic-wise Notes</span>
+              <textarea
+                value={notesDraft.topics}
+                onChange={(e) => setNotesDraft((d) => ({ ...d, topics: e.target.value }))}
+                rows={8}
+                placeholder={"Algebra Basics\n- Variables and constants\n- Solving linear equations\n\nQuadratic Equations\n- Standard form"}
+                className="w-full rounded-xl border border-stone-200 dark:border-stone-700 bg-white dark:bg-stone-900 text-sm text-stone-800 dark:text-stone-100 p-3 focus:outline-none focus:ring-2 focus:ring-brand-200"
+              />
+              <span className="block text-[11px] text-stone-500 dark:text-stone-400">
+                Separate topics with a blank line. Start each bullet with &quot;-&quot;.
+              </span>
+            </label>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" size="sm" onClick={() => setEditingNotes(false)} disabled={savingNotes}>
+                Cancel
+              </Button>
+              <Button variant="primary" size="sm" onClick={handleSaveNotes} loading={savingNotes} disabled={savingNotes}>
+                Save Notes
+              </Button>
+            </div>
+          </Card>
+        )}
+
         {notes && (
           <>
+            {/* Planned vs Covered Topics Card */}
+            {notes.plan_vs_covered?.length > 0 && (
+              <Card className="p-5 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-label">Planned vs Covered Topics</h2>
+                  <span className="text-xs text-stone-400">
+                    {notes.plan_vs_covered.filter(i => (i.status || "").toLowerCase() === "covered").length} of {notes.plan_vs_covered.length} covered
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {notes.plan_vs_covered.map((item, index) => {
+                    const status = (item.status || "covered").toLowerCase();
+                    const isCovered = status === "covered";
+                    const isPartial = status === "partially_covered" || status === "partial";
+                    return (
+                      <div
+                        key={index}
+                        className="rounded-xl border border-stone-200/60 dark:border-stone-800 bg-stone-50/80 dark:bg-stone-800/40 p-3 space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-medium text-stone-800 dark:text-stone-200">
+                            {item.topic}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full ${
+                              isCovered
+                                ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300"
+                                : isPartial
+                                ? "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300"
+                                : "bg-rose-100 text-rose-800 dark:bg-rose-900/30 dark:text-rose-300"
+                            }`}
+                          >
+                            {isCovered ? "Covered" : isPartial ? "Partially Covered" : "Not Covered"}
+                          </span>
+                        </div>
+                        {item.evidence && (
+                          <p className="text-xs text-stone-500 dark:text-stone-400 leading-relaxed">
+                            <span className="font-medium text-stone-600 dark:text-stone-300">Evidence: </span>
+                            {item.evidence}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </Card>
+            )}
             {(notes.summary || notes.topic_summary || notes.description || notes.session_agenda) && (
               <Card className="p-5 space-y-3">
                 <h2 className="text-label">Summary</h2>
@@ -524,6 +885,42 @@ export default function SessionNotes() {
               <Card className="p-5 space-y-3">
                 <h2 className="text-label">Key Concepts</h2>
                 <NotesBulletList items={notes.key_concepts} />
+              </Card>
+            )}
+
+            {notes.definitions?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Definitions</h2>
+                <NotesBulletList items={notes.definitions} />
+              </Card>
+            )}
+
+            {notes.key_points?.length > 0 && (
+              <Card className="p-5 space-y-3">
+                <h2 className="text-label">Key Points</h2>
+                <NotesBulletList items={notes.key_points} />
+              </Card>
+            )}
+
+            {notes.slide_notes?.length > 0 && (
+              <Card className="p-5 space-y-4">
+                <h2 className="text-label">Slide-by-Slide Notes</h2>
+                {notes.slide_notes.map((slide, index) => (
+                  <div key={`${slide.title}-${index}`} className="space-y-2">
+                    <h3 className="text-sm font-semibold text-stone-800 dark:text-stone-200">
+                      {slide.title || `Slide ${index + 1}`}
+                      {slide.timestamp ? (
+                        <span className="ml-2 text-xs font-normal text-stone-400">{slide.timestamp}</span>
+                      ) : null}
+                    </h3>
+                    <NotesBulletList items={slide.notes || slide.bullets} />
+                    {slide.code?.length > 0 && (
+                      <pre className="overflow-x-auto rounded-xl bg-stone-900 text-stone-100 p-3 text-xs leading-relaxed">
+                        {slide.code.join("\n")}
+                      </pre>
+                    )}
+                  </div>
+                ))}
               </Card>
             )}
 
@@ -642,32 +1039,48 @@ export default function SessionNotes() {
               {snapshots.map((snap, idx) => {
                 const imgSrc = snapshotUrls[snap.id];
                 return (
-                  <button
+                  <div
                     key={snap.id || idx}
-                    type="button"
-                    onClick={() => imgSrc && setPreviewSnapshot({ ...snap, imgSrc })}
-                    className="group text-left rounded-xl border border-stone-200 dark:border-stone-700 overflow-hidden bg-stone-50 dark:bg-stone-800/60 hover:border-brand-400 transition"
+                    className="relative group rounded-xl border border-stone-200 dark:border-stone-700 overflow-hidden bg-stone-50 dark:bg-stone-800/60 hover:border-brand-400 transition"
                   >
-                    <div className="aspect-video bg-stone-900 flex items-center justify-center overflow-hidden">
-                      {imgSrc ? (
-                        <img
-                          src={imgSrc}
-                          alt={snap.label || `Snapshot ${idx + 1}`}
-                          className="w-full h-full object-contain group-hover:scale-[1.02] transition-transform"
-                        />
-                      ) : (
-                        <Spinner size="sm" />
-                      )}
-                    </div>
-                    <div className="p-2.5">
-                      <p className="text-xs font-medium text-stone-800 dark:text-stone-200 truncate">
-                        {snap.label || `Snapshot #${idx + 1}`}
-                      </p>
-                      <p className="text-[10px] text-stone-400 dark:text-stone-500 mt-0.5">
-                        {(snap.capture_source || snap.source) === "manual" ? "Manual capture" : "Auto capture"}
-                      </p>
-                    </div>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => imgSrc && setPreviewSnapshot({ ...snap, imgSrc })}
+                      className="w-full text-left"
+                    >
+                      <div className="aspect-video bg-stone-900 flex items-center justify-center overflow-hidden">
+                        {imgSrc ? (
+                          <img
+                            src={imgSrc}
+                            alt={snap.label || `Snapshot ${snap.sequence || idx + 1}`}
+                            className="w-full h-full object-contain group-hover:scale-[1.02] transition-transform"
+                          />
+                        ) : (
+                          <Spinner size="sm" />
+                        )}
+                      </div>
+                      <div className="p-2.5">
+                        <p className="text-xs font-medium text-stone-800 dark:text-stone-200 truncate">
+                          {snap.label || `Snapshot #${snap.sequence || idx + 1}`}
+                        </p>
+                        <p className="text-[10px] text-stone-400 dark:text-stone-500 mt-0.5">
+                          {(snap.capture_source || snap.source) === "manual" ? "Manual capture" : "Auto capture"}
+                        </p>
+                      </div>
+                    </button>
+                    {isTeacher && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSnapshot(snap)}
+                        disabled={deletingSnapshotId === snap.id}
+                        title="Delete snapshot"
+                        aria-label={`Delete snapshot ${snap.sequence || idx + 1}`}
+                        className="absolute top-2 right-2 p-1.5 rounded-lg bg-black/60 text-white hover:bg-rose-600 disabled:opacity-60 transition-colors"
+                      >
+                        {deletingSnapshotId === snap.id ? <Spinner size="sm" /> : <Trash2 size={14} />}
+                      </button>
+                    )}
+                  </div>
                 );
               })}
             </div>

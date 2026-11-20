@@ -267,7 +267,7 @@ async def enrich_session_notes(
             ss_summary = (
                 f"Teacher shared their screen during the session; "
                 f"{len(formatted_snapshots)} snapshot{'s' if len(formatted_snapshots) != 1 else ''} "
-                f"captured and attached below."
+                f"captured and used for text extraction."
             )
         else:
             ss_summary = "Teacher shared their screen during the live session."
@@ -706,58 +706,7 @@ def create_skillsphere_pdf_class():
                     self.ln(2)
 
         def render_snapshot_gallery(self, snapshot_images: Optional[list[dict]]) -> None:
-            if not snapshot_images:
-                return
-            avail_w = self.usable_width()
-            avail_page_h = float(self.h) - float(self.t_margin) - float(self.b_margin)
-            max_img_w = min(172.0, max(20.0, avail_w - 4.0))
-            max_img_h = min(92.0, max(30.0, avail_page_h - 24.0))
-
-            for idx, snap in enumerate(snapshot_images, start=1):
-                if not isinstance(snap, dict):
-                    continue
-                prepared = _prepare_pdf_image(snap.get("bytes") or b"")
-                if not prepared:
-                    continue
-                img_buf, width_px, height_px = prepared
-                aspect = height_px / width_px if width_px else 0.5625
-                img_w = max_img_w
-                img_h = img_w * aspect
-                if img_h > max_img_h:
-                    img_h = max_img_h
-                    img_w = img_h / aspect
-
-                label = _as_clean_str(snap.get("label")) or f"Shared Screen Snapshot #{idx}"
-                captured_at = _as_clean_str(snap.get("captured_at"))
-                offset = _format_offset(snap.get("offset_seconds"))
-                snap_type = _as_clean_str(snap.get("type") or "screen")
-                source = _as_clean_str(snap.get("source") or "auto")
-                kind = "Whiteboard" if snap_type == "whiteboard" else "Screen"
-                meta_parts = [
-                    p for p in (
-                        f"at {offset}" if offset else "",
-                        captured_at,
-                        f"{source} capture" if source else "",
-                    ) if p
-                ]
-                caption = f"{kind} snapshot {idx}: {label}" + (f" ({', '.join(meta_parts)})" if meta_parts else "")
-
-                est_caption_lines = max(1, (len(caption) // 70) + 1)
-                needed_h = est_caption_lines * 5.5 + img_h + 7.0
-                if self.get_y() + needed_h > (self.h - self.b_margin):
-                    self.add_page()
-
-                self.set_x(float(self.l_margin))
-                self.set_font(self.font_family_name, "B", 9.5)
-                self.set_text_color(70, 70, 80)
-                self.render_wrapped_text(caption, line_height=5.5)
-
-                x_pos = float(self.l_margin) + (avail_w - img_w) / 2.0
-                y_pos = self.get_y() + 1.0
-                self.set_draw_color(210, 210, 215)
-                self.rect(x_pos, y_pos, img_w, img_h)
-                self.image(img_buf, x=x_pos, y=y_pos, w=img_w, h=img_h)
-                self.set_xy(float(self.l_margin), y_pos + img_h + 5.0)
+            return
 
         def header(self):
             self.set_fill_color(255, 127, 80)
@@ -876,9 +825,14 @@ def generate_notes_pdf(
     skill: str,
     snapshot_images: Optional[list[dict]] = None,
 ) -> bytes:
+    from app.core.config import settings
     from app.services.notes_pdf import render_notes_pdf
+    from app.services.reportlab_notes_pdf import render_notes_pdf_reportlab
 
-    return render_notes_pdf(notes, skill, snapshot_images=snapshot_images)
+    engine = (getattr(settings, "notes_pdf_engine", "reportlab") or "reportlab").strip().lower()
+    if engine == "reportlab":
+        return render_notes_pdf_reportlab(notes, skill)
+    return render_notes_pdf(notes, skill)
 
     if not isinstance(notes, dict):
         notes = {}
