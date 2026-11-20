@@ -3,8 +3,8 @@ One-off diagnostic: inspect the stored user document(s) for a given email.
 
 Usage:
     cd backend
-    python scripts/diagnose_login.py sujaysenthil2004@gmail.com
-    python scripts/diagnose_login.py sujaysenthil2004@gmail.com vimal123   # also tests password
+    python scripts/diagnose_login.py <email>
+    python scripts/diagnose_login.py <email> <candidate-password>
 """
 
 import asyncio
@@ -21,8 +21,11 @@ MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "skillsphere")
 
 
 async def main():
-    target = sys.argv[1] if len(sys.argv) > 1 else "sujaysenthil2004@gmail.com"
+    target = sys.argv[1] if len(sys.argv) > 1 else None
     candidate_pw = sys.argv[2] if len(sys.argv) > 2 else None
+    if not target:
+        print("Usage: python scripts/diagnose_login.py <email> [candidate-password]")
+        return
 
     client = AsyncIOMotorClient(MONGO_URI)
     db = client[MONGO_DB_NAME]

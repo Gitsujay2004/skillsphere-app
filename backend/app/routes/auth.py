@@ -267,28 +267,8 @@ async def register(body: RegisterRequest):
 
 @router.post("/login")
 async def login(body: LoginRequest):
-    # TEMPORARY DEBUG LOGGING — remove after diagnosing login issue
-    print(f"[AUTH-DEBUG] login attempt: submitted email={body.email!r}")
     user = await User.find_one(User.email == body.email)
-    print(f"[AUTH-DEBUG] user found by exact email match: {user is not None}")
-    if not user:
-        # Case-insensitive / whitespace-trimmed fallback probe (diagnostics only)
-        alt = await User.find_one(
-            {"email": {"$regex": f"^{body.email.strip()}$", "$options": "i"}}
-        )
-        if alt is not None:
-            print(
-                f"[AUTH-DEBUG] CASE/VARIANT MISMATCH: no exact hit, but a document "
-                f"exists with stored email={alt.email!r} "
-                f"(auth_providers={alt.auth_providers})"
-            )
-    else:
-        print(f"[AUTH-DEBUG] stored email={user.email!r}, auth_providers={user.auth_providers}")
-
-        # Social-only accounts (no password ever set) must not fall through to
-        # the generic "Invalid email or password" — point the user at the
-        # provider they signed up with instead. Only returned when the account
-        # actually exists, so registration status is never leaked here.
+    if user:
         providers = user.auth_providers or []
         if not user.password_hash or "email" not in providers:
             if "google" in providers:
@@ -309,34 +289,7 @@ async def login(body: LoginRequest):
                 },
             )
 
-        stored_hash = user.password_hash or ""
-        # TEMPORARY: hash inspection (server-side only) — prefix reveals scheme:
-        # $2b$/$2a$ = bcrypt, $argon2 = argon2, anything else is garbled/plaintext
-        print(
-            f"[AUTH-DEBUG] stored password_hash: len={len(stored_hash)}, "
-            f"prefix={stored_hash[:10]!r}, suffix={stored_hash[-4:]!r}"
-        )
-        # TEMPORARY (#3): submitted password length only — never log the value itself.
-        # A clean False from checkpw means non-empty; empty would raise ValueError.
-        print(
-            f"[AUTH-DEBUG] submitted password: len={len(body.password)}, "
-            f"type={type(body.password).__name__}"
-        )
-        # TEMPORARY (#5): sanity-check the hashing config — generate a fresh bcrypt
-        # hash of 'vimal123' with current settings and compare its prefix pattern
-        # ($2b$12$...) against the stored hash's prefix, then directly test the
-        # stored hash against the candidate password. Read-only diagnostics.
-        fresh = hash_password("vimal123")
-        print(
-            f"[AUTH-DEBUG] fresh hash of 'vimal123': len={len(fresh)}, "
-            f"prefix={fresh[:10]!r} | stored prefix={stored_hash[:10]!r} "
-            f"(scheme+cost match: {fresh[:7] == stored_hash[:7]})"
-        )
-        direct = verify_password("vimal123", stored_hash)
-        print(f"[AUTH-DEBUG] stored hash matches literal 'vimal123': {direct}")
-        pw_ok = verify_password(body.password, stored_hash)
-        print(f"[AUTH-DEBUG] password verification passed: {pw_ok}")
-        if not pw_ok:
+        if not verify_password(body.password, user.password_hash):
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
     if not user:
