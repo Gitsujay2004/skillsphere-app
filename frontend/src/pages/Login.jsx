@@ -69,7 +69,7 @@ export default function Login() {
                 </button>
               </div>
             ) : error ? (
-              <div className="bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 text-sm px-4 py-2.5 rounded-xl">
+              <div className="border border-[#F2D28B] bg-[#FFF4D6] text-[#72521D] text-sm px-4 py-2.5 rounded-xl">
                 {error}
               </div>
             ) : null}

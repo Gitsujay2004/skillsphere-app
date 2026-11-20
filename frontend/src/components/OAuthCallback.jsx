@@ -59,7 +59,7 @@ export default function OAuthCallback() {
     return (
       <div className="min-h-[80vh] flex items-center justify-center px-4">
         <div className="max-w-md w-full text-center">
-          <div className="bg-rose-50 dark:bg-rose-900/30 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-400 px-6 py-8 rounded-xl">
+          <div className="border border-[#F2D28B] bg-[#FFF4D6] text-[#72521D] px-6 py-8 rounded-xl">
             <h2 className="text-xl font-semibold mb-4">Authentication Failed</h2>
             <p className="mb-6">{error}</p>
             <button

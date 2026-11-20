@@ -487,7 +487,7 @@ export default function SessionNotes() {
                 type="button"
                 onClick={handleRetryNotes}
                 disabled={retrying}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-900/20 px-3 py-1.5 rounded-lg disabled:opacity-60"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#A66A00] border border-[#F2D28B] hover:bg-[#FFF4D6] px-3 py-1.5 rounded-lg disabled:opacity-60"
               >
                 {retrying ? <Spinner size="sm" /> : null}
                 Retry
@@ -504,13 +504,13 @@ export default function SessionNotes() {
 
         <div aria-live="polite" className="space-y-1">
           {buttonState.message && (
-            <p className="text-xs text-rose-600 dark:text-rose-400">{buttonState.message}</p>
+            <p className="text-xs text-[#A66A00]">{buttonState.message}</p>
           )}
           {notesErrorMessage && (
-            <p className="text-xs text-rose-600 dark:text-rose-400">{notesErrorMessage}</p>
+            <p className="text-xs text-[#A66A00]">{notesErrorMessage}</p>
           )}
           {error && !notesErrorMessage && (
-            <p className="text-xs text-rose-600 dark:text-rose-400">{error}</p>
+            <p className="text-xs text-[#A66A00]">{error}</p>
           )}
         </div>
 
@@ -629,7 +629,7 @@ export default function SessionNotes() {
                 <span>Loading recorded video...</span>
               </div>
             ) : recordingLoadError ? (
-              <p className="text-xs text-rose-600 dark:text-rose-400">{recordingLoadError}</p>
+              <p className="text-xs text-[#A66A00]">{recordingLoadError}</p>
             ) : recordingUrl ? (
               <div className="space-y-2">
                 <video
@@ -676,9 +676,9 @@ export default function SessionNotes() {
         )}
 
         {buttonState.state === "failed" && (
-          <Card className="p-5 border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-900/20">
-            <p className="text-sm text-rose-700 dark:text-rose-400">{buttonState.message}</p>
-            <Button variant="danger" size="sm" className="mt-3" onClick={handleRetryNotes} disabled={retrying}>
+          <Card className="p-5 border border-[#F2D28B] bg-[#FFF4D6]">
+            <p className="text-sm text-[#72521D]">{buttonState.message}</p>
+            <Button variant="secondary" size="sm" className="mt-3" onClick={handleRetryNotes} disabled={retrying}>
               {retrying ? "Retrying..." : "Retry Notes"}
             </Button>
           </Card>

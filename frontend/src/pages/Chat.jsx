@@ -8,6 +8,7 @@ import Button from "../ui/Button.jsx";
 import Spinner from "../ui/Spinner.jsx";
 import { Pencil, Paperclip, File, Check, CheckCheck, ArrowLeft } from "lucide-react";
 import { parseUTCDate, formatDateTime } from "../lib/dateUtils.js";
+import { showError } from "../lib/toast.js";
 
 export default function Chat() {
   const { chatId } = useParams();
@@ -39,8 +40,12 @@ export default function Chat() {
     const token = localStorage.getItem("token");
     const wsUrl = api.chatWsUrl(chatId, token);
     console.log("[Chat] Connecting WebSocket to:", wsUrl);
+    let closing = false;
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
+    const notifyDisconnect = () => {
+      if (!closing) showError("Live chat connection lost. Trying to reconnect…", { category: "websocket" });
+    };
     ws.onopen = () => { console.log("[Chat] WebSocket connected"); setConnected(true); };
     ws.onmessage = (e) => {
       try {
@@ -57,9 +62,9 @@ export default function Chat() {
         }
       } catch (err) { console.error("[Chat] Error parsing message:", err); }
     };
-    ws.onclose = (e) => { console.log("[Chat] WebSocket closed:", e.code, e.reason); setConnected(false); };
-    ws.onerror = (e) => { console.error("[Chat] WebSocket error:", e); setConnected(false); };
-    return () => { ws.close(); wsRef.current = null; };
+    ws.onclose = (e) => { console.log("[Chat] WebSocket closed:", e.code, e.reason); setConnected(false); notifyDisconnect(); };
+    ws.onerror = (e) => { console.error("[Chat] WebSocket error:", e); setConnected(false); notifyDisconnect(); };
+    return () => { closing = true; ws.close(); wsRef.current = null; };
   }, [chat, chatId, user]);
 
   if (!chatId) return <Navigate to="/chat" replace />;

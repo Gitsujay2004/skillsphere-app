@@ -164,7 +164,7 @@ export default function CompleteProfile() {
 
         <form onSubmit={handleSubmit} className="space-y-6">
           {error && (
-            <div className="bg-rose-50 border border-rose-200 text-rose-700 text-sm px-4 py-2.5 rounded-xl">
+            <div className="border border-[#F2D28B] bg-[#FFF4D6] text-[#72521D] text-sm px-4 py-2.5 rounded-xl">
               {error}
             </div>
           )}

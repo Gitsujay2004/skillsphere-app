@@ -2203,6 +2203,7 @@ export default function LiveClassroom() {
         const delay = Math.min(10000, 1500 * Math.pow(1.6, attempt - 1));
         debugLog("[WS] reconnecting", { attempt, delay });
         setWsStatus("reconnecting");
+        showError("Live classroom connection interrupted. Trying to reconnect…", { category: "websocket" });
         reconnectTimerRef.current = setTimeout(() => {
           if (!intentionalHangupRef.current && !sessionEndedRef.current && inCallRef.current) {
             connectWs();
@@ -3135,7 +3136,8 @@ export default function LiveClassroom() {
           <div
             className={`flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl text-xs border ${
               (mediaNotice?.type === "error" || recordingError)
-                ? "bg-rose-50 dark:bg-rose-900/20 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"
+                  ? "border border-[#F2D28B] bg-[#FFF4D6] text-[#72521D]"
+
                 : mediaNotice?.type === "success"
                 ? "bg-mint-50 dark:bg-mint-900/20 border-mint-200 dark:border-mint-800 text-mint-700 dark:text-mint-300"
                 : "bg-amber-50 dark:bg-amber-900/20 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300"

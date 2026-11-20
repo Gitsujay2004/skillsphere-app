@@ -38,7 +38,7 @@ export default function NotesDownloadButton({
       </Button>
       {buttonState.showRetry && (
         <Button
-          variant="danger"
+          variant="secondary"
           size="sm"
           className="w-full"
           loading={retrying}
@@ -63,7 +63,7 @@ export default function NotesDownloadButton({
           aria-live="polite"
           className={`text-xs ${
             buttonState.state === "failed" || (errorMessage && !buttonState.message)
-              ? "text-rose-600 dark:text-rose-400"
+              ? "text-[#A66A00]"
               : "text-slate-500 dark:text-slate-400"
           }`}
         >

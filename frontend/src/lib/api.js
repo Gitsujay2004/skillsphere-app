@@ -1,4 +1,6 @@
 import { parsePdfResponse } from "./downloadFilename.mjs";
+import { showError } from "./toast.js";
+import { friendlyNotification } from "./notification.mjs";
 
 const BASE = "/api";
 
@@ -11,38 +13,103 @@ function authHeaders() {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function request(method, path, body) {
+function toMessage(value) {
+  if (typeof value === "string") return value;
+  if (value === undefined || value === null) return "";
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function markNetworkError(err, path) {
+  const notification = friendlyNotification(err, { status: 0, path, category: "network" });
+  err.status = 0;
+  err.code = "NETWORK_ERROR";
+  err.category = notification.category;
+  err.friendlyMessage = notification.message;
+  err.message = notification.message;
+  return err;
+}
+
+function createApiError(rawMessage, { path, status, data = {} }) {
+  const notification = friendlyNotification(rawMessage, {
+    status,
+    path,
+    code: data?.error,
+  });
+  const err = new Error(notification.message);
+  err.status = status ?? null;
+  err.category = notification.category;
+  err.friendlyMessage = notification.message;
+  if (typeof data?.error === "string") err.code = data.error;
+  return err;
+}
+
+function normalizeKnownError(err, path, category) {
+  const normalized = err instanceof Error ? err : new Error(toMessage(err));
+  const notification = friendlyNotification(normalized, {
+    path,
+    status: normalized.status,
+    code: normalized.code,
+    category: normalized.category || category,
+  });
+  normalized.message = notification.message;
+  normalized.friendlyMessage = notification.message;
+  normalized.category = notification.category;
+  return normalized;
+}
+
+function notifyApiError(err, path, options = {}) {
+  if (options.silent || err?.silent || err?.__apiNotificationHandled) return;
+  showError(err, {
+    path,
+    status: err?.status,
+    code: err?.code,
+    category: err?.category,
+  });
+  err.__apiNotificationHandled = true;
+}
+
+async function request(method, path, body, options = {}) {
   const headers = { ...authHeaders() };
 
   if (method !== "GET" && method !== "DELETE") {
     headers["Content-Type"] = "application/json";
   }
 
-  const res = await fetch(`${BASE}${path}`, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-  });
-
-  const text = await res.text();
-  let data;
   try {
-    data = JSON.parse(text);
-  } catch {
-    if (!res.ok) {
-      throw new Error(`Something went wrong — ${res.status}`);
+    let res;
+    try {
+      res = await fetch(`${BASE}${path}`, {
+        method,
+        headers,
+        body: body ? JSON.stringify(body) : undefined,
+      });
+    } catch (err) {
+      throw markNetworkError(err, path);
     }
-    throw new Error("Unexpected response from server");
-  }
 
-  if (!res.ok) {
-    const message = data.detail || data.message || "Request failed";
-    const err = new Error(typeof message === "string" ? message : JSON.stringify(message));
-    if (typeof data.error === "string") err.code = data.error;
+    const text = await res.text();
+    let data;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (!res.ok) throw createApiError(`Request failed (${res.status})`, { path, status: res.status });
+      throw createApiError("Unexpected response from server", { path, status: res.status });
+    }
+
+    if (!res.ok) {
+      const message = data?.detail || data?.message || "Request failed";
+      throw createApiError(toMessage(message), { path, status: res.status, data });
+    }
+
+    return data;
+  } catch (err) {
+    notifyApiError(err, path, options);
     throw err;
   }
-
-  return data;
 }
 
 async function uploadRequest(method, path, formData, options = {}) {
@@ -53,46 +120,90 @@ async function uploadRequest(method, path, formData, options = {}) {
   const retryDelayMs = Math.max(0, Number(options.retryDelayMs) || 400);
   let lastError = null;
 
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    try {
-      const res = await fetch(`${BASE}${path}`, {
-        method,
-        headers,
-        body: formData,
-        keepalive: Boolean(options.keepalive),
-      });
+  try {
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        let res;
+        try {
+          res = await fetch(`${BASE}${path}`, {
+            method,
+            headers,
+            body: formData,
+            keepalive: Boolean(options.keepalive),
+          });
+        } catch (err) {
+          throw markNetworkError(err, path);
+        }
 
-      const text = await res.text();
+        const text = await res.text();
+        let data;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          if (!res.ok) throw createApiError(`Request failed (${res.status})`, { path, status: res.status });
+          throw createApiError("Unexpected response from server", { path, status: res.status });
+        }
+
+        if (!res.ok) {
+          const message = data?.detail || data?.message || "Upload failed";
+          throw createApiError(toMessage(message), { path, status: res.status, data });
+        }
+
+        return data;
+      } catch (err) {
+        lastError = err;
+        const retryable = err?.status === 0 || err?.status === 429 || err?.status >= 500;
+        if (!retryable || attempt >= attempts) throw err;
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+      }
+    }
+
+    throw lastError || createApiError("Upload failed", { path });
+  } catch (err) {
+    notifyApiError(err, path, options);
+    throw err;
+  }
+}
+
+async function binaryRequest(path, { category, status } = {}) {
+  try {
+    let res;
+    try {
+      res = await fetch(`${BASE}${path}`, { headers: { ...authHeaders() } });
+    } catch (err) {
+      throw markNetworkError(err, path);
+    }
+    return await parsePdfResponse(res);
+  } catch (err) {
+    const normalized = normalizeKnownError(err, path, category);
+    if (status && normalized.status === undefined) normalized.status = status;
+    notifyApiError(normalized, path);
+    throw normalized;
+  }
+}
+
+async function blobRequest(path, category) {
+  try {
+    let res;
+    try {
+      res = await fetch(`${BASE}${path}`, { headers: { ...authHeaders() } });
+    } catch (err) {
+      throw markNetworkError(err, path);
+    }
+    if (!res.ok) {
       let data;
       try {
-        data = JSON.parse(text);
-      } catch {
-        if (!res.ok) {
-          const err = new Error(`Something went wrong — ${res.status}`);
-          err.status = res.status;
-          throw err;
-        }
-        throw new Error("Unexpected response from server");
-      }
-
-      if (!res.ok) {
-        const message = data.detail || data.message || "Upload failed";
-        const err = new Error(typeof message === "string" ? message : JSON.stringify(message));
-        err.status = res.status;
-        if (typeof data.error === "string") err.code = data.error;
-        throw err;
-      }
-
-      return data;
-    } catch (err) {
-      lastError = err;
-      const retryable = err?.status === undefined || err.status === 429 || err.status >= 500;
-      if (!retryable || attempt >= attempts) throw err;
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs * attempt));
+        data = await res.json();
+      } catch {}
+      const message = data?.detail || data?.message || `Request failed (${res.status})`;
+      throw createApiError(toMessage(message), { path, status: res.status, data });
     }
+    return res.blob();
+  } catch (err) {
+    const normalized = normalizeKnownError(err, path, category);
+    notifyApiError(normalized, path);
+    throw normalized;
   }
-
-  throw lastError || new Error("Upload failed");
 }
 
 export const api = {
@@ -172,7 +283,7 @@ export const api = {
   createChat: (sessionId) => request("POST", "/chat", { session_id: sessionId }),
   markChatRead: (chatId) => request("PUT", `/chat/${chatId}/read`),
   uploadChatFile: (chatId, formData) => uploadRequest("POST", `/chat/${chatId}/upload`, formData),
-  getChatNotes: (chatId) => request("GET", `/chat/${chatId}/notes`),
+  getChatNotes: (chatId) => request("GET", `/chat/${chatId}/notes`, undefined, { silent: true }),
   updateChatNotes: (chatId, notes) => request("PUT", `/chat/${chatId}/notes`, { notes }),
   chatWsUrl: (chatId, token) => {
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -235,7 +346,7 @@ export const api = {
   // Live Sessions
   listLiveSessions: () => request("GET", "/live-sessions"),
   getUpcomingLiveSessions: () => request("GET", "/live-sessions/upcoming"),
-  getLiveSession: (id) => request("GET", `/live-sessions/${id}`),
+  getLiveSession: (id) => request("GET", `/live-sessions/${id}`, undefined, { silent: true }),
   scheduleLiveSession: (body) => request("POST", "/live-sessions", body),
   updateLiveSessionStatus: (id, status) =>
     request("PUT", `/live-sessions/${id}/status`, { status }),
@@ -267,22 +378,8 @@ export const api = {
     request("PUT", `/live-sessions/${liveSessionId}/recording/access`, {
       shared_with_student: Boolean(sharedWithStudent),
     }),
-  fetchRecordingBlob: async (liveSessionId) => {
-    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/recording`, {
-      headers: { ...authHeaders() },
-    });
-    if (!res.ok) {
-      let detail;
-      try {
-        const data = await res.json();
-        detail = data.detail || data.message;
-      } catch {}
-      const err = new Error(detail || `Failed to load recording (${res.status})`);
-      err.status = res.status;
-      throw err;
-    }
-    return res.blob();
-  },
+  fetchRecordingBlob: async (liveSessionId) =>
+    blobRequest(`/live-sessions/${liveSessionId}/recording`, "recording"),
   uploadScreenSnapshot: (liveSessionId, formData) =>
     uploadRequest("POST", `/live-sessions/${liveSessionId}/snapshots`, formData, {
       attempts: 3,
@@ -299,15 +396,8 @@ export const api = {
     request("GET", `/live-sessions/${liveSessionId}/snapshots`),
   deleteScreenSnapshot: (liveSessionId, snapshotId) =>
     request("DELETE", `/live-sessions/${liveSessionId}/snapshots/${snapshotId}`),
-  fetchSnapshotBlob: async (liveSessionId, snapshotId) => {
-    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/snapshots/${snapshotId}`, {
-      headers: { ...authHeaders() },
-    });
-    if (!res.ok) {
-      throw new Error(`Failed to load snapshot (${res.status})`);
-    }
-    return res.blob();
-  },
+  fetchSnapshotBlob: async (liveSessionId, snapshotId) =>
+    blobRequest(`/live-sessions/${liveSessionId}/snapshots/${snapshotId}`, "upload"),
 
   // Session Notes
   generateSessionNotes: (liveSessionId, force = false) =>
@@ -318,7 +408,9 @@ export const api = {
   getSessionNotes: (liveSessionId) =>
     request(
       "GET",
-      `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`
+      `/live-sessions/${liveSessionId}/notes?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
+      undefined,
+      { silent: true }
     ),
   updateSessionNotes: (liveSessionId, notes) =>
     request(
@@ -327,29 +419,23 @@ export const api = {
       { notes }
     ),
   getSessionNotesStatus: (liveSessionId) =>
-    request("GET", `/live-sessions/${liveSessionId}/notes/status`),
+    request("GET", `/live-sessions/${liveSessionId}/notes/status`, undefined, { silent: true }),
   cancelSessionNotes: (liveSessionId) =>
     request("POST", `/live-sessions/${liveSessionId}/notes/cancel`),
   notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
-  downloadSessionNotesPdf: async (liveSessionId) => {
-    const res = await fetch(
-      `${api.notesPdfUrl(liveSessionId)}?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
-      { headers: { ...authHeaders() } }
-    );
-    return parsePdfResponse(res);
-  },
+  downloadSessionNotesPdf: async (liveSessionId) =>
+    binaryRequest(
+      `/live-sessions/${liveSessionId}/notes/pdf?tz_offset_minutes=${new Date().getTimezoneOffset()}`,
+      { category: "pdf" }
+    ),
 
   // Video Notes — compatibility alias for the stored session-notes PDF
-  downloadVideoNotesPdf: async (liveSessionId) => {
-    const res = await fetch(`${BASE}/live-sessions/${liveSessionId}/video-notes/pdf`, {
-      headers: { ...authHeaders() },
-    });
-    return parsePdfResponse(res);
-  },
+  downloadVideoNotesPdf: async (liveSessionId) =>
+    binaryRequest(`/live-sessions/${liveSessionId}/video-notes/pdf`, { category: "pdf" }),
 
   // Notifications
   listNotifications: () => request("GET", "/notifications"),
-  getUnreadCount: () => request("GET", "/notifications/unread-count"),
+  getUnreadCount: () => request("GET", "/notifications/unread-count", undefined, { silent: true }),
   markNotificationRead: (id) => request("PUT", "/notifications/read", { notification_id: id }),
   markAllNotificationsRead: () => request("PUT", "/notifications/read-all"),
 
