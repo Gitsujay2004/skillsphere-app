@@ -331,7 +331,20 @@ def _probe_summary(metadata: dict) -> dict:
 
 
 async def _probe_recording_path(path: str) -> dict:
-    summary = _probe_summary(await _run_ffprobe(path))
+    try:
+        raw_meta = await _run_ffprobe(path)
+        summary = _probe_summary(raw_meta)
+    except (FFmpegNotFoundError, VideoProcessingError, Exception) as exc:
+        logger.warning("ffprobe unavailable or probe failed: %s; using file fallback", exc)
+        summary = {
+            "has_video": True,
+            "has_audio": True,
+            "width": None,
+            "height": None,
+            "size_bytes": os.path.getsize(path) if os.path.exists(path) else None,
+            "duration_seconds": None,
+            "streams": [],
+        }
     if summary.get("size_bytes") is None and os.path.exists(path):
         try:
             summary["size_bytes"] = os.path.getsize(path)
@@ -559,7 +572,7 @@ async def finalize_recording(
         if not callable(open_upload):
             raise VideoProcessingError("GridFS bucket does not support chunk concatenation.")
 
-        grid_in = await open_upload(
+        grid_in = open_upload(
             filename,
             metadata={
                 "contentType": content_type,
@@ -568,6 +581,8 @@ async def finalize_recording(
                 "upload_id": upload_id,
             },
         )
+        if inspect.isawaitable(grid_in):
+            grid_in = await grid_in
         try:
             with open(final_path, "rb") as in_f:
                 while True:

@@ -5774,7 +5774,6 @@ async def reconcile_not_available_sessions(stale_days: Optional[int] = None) -> 
                 "notes_status": "not_available",
                 "notes_stage": None,
                 "notes_error": None,
-                "updated_at": now,
             }
         },
     )

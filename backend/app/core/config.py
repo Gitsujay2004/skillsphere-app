@@ -111,7 +111,11 @@ class Settings(BaseSettings):
     facebook_client_secret: str = ""
 
     # Frontend origin — OAuth callbacks redirect the browser here with the JWT.
-    frontend_url: str = "http://localhost:5173"
+    frontend_url: str = (
+        "https://localhost:5173"
+        if (BACKEND_DIR.parent / "frontend" / "certs" / "cert.pem").exists()
+        else "http://localhost:5173"
+    )
 
     # SMS delivery (Twilio) — phone OTP verification. Leave the SID/token
     # empty to fall back to console logging of the OTP (dev mode).

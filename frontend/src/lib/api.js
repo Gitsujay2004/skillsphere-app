@@ -370,10 +370,16 @@ export const api = {
   },
   uploadRecording: (liveSessionId, formData, options) =>
     uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/upload`, formData, options),
-  uploadRecordingChunk: (liveSessionId, formData, options) =>
-    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/chunk`, formData, options),
-  finalizeRecording: (liveSessionId, formData, options) =>
-    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/finalize`, formData, options),
+  uploadRecordingChunk: (liveSessionId, formData, options = {}) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/chunk`, formData, {
+      silent: true,
+      ...options,
+    }),
+  finalizeRecording: (liveSessionId, formData, options = {}) =>
+    uploadRequest("POST", `/live-sessions/${liveSessionId}/recording/finalize`, formData, {
+      silent: true,
+      ...options,
+    }),
   updateRecordingAccess: (liveSessionId, sharedWithStudent) =>
     request("PUT", `/live-sessions/${liveSessionId}/recording/access`, {
       shared_with_student: Boolean(sharedWithStudent),

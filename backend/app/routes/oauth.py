@@ -13,9 +13,11 @@ valid because the browser never leaves the backend origin during the OAuth round
 """
 
 import logging
+import re
 import secrets
 from datetime import datetime
-from urllib.parse import parse_qs, quote
+from typing import Optional
+from urllib.parse import parse_qs, quote, urlparse
 
 import httpx
 from fastapi import APIRouter, Request
@@ -69,15 +71,36 @@ def _is_configured(provider: str) -> bool:
         else settings.facebook_client_secret
     )
     return bool(client_id and client_secret)
-def _frontend(path: str, **params) -> str:
-    url = f"{settings.frontend_url.rstrip('/')}/{path.lstrip('/')}"
+def _get_frontend_base(request: Optional[Request] = None) -> str:
+    if request:
+        try:
+            stored = request.session.get("frontend_origin")
+            if stored:
+                return stored
+        except Exception:
+            pass
+        referer = request.headers.get("referer") or request.headers.get("origin")
+        if referer:
+            parsed = urlparse(referer)
+            if parsed.scheme and parsed.netloc:
+                return f"{parsed.scheme}://{parsed.netloc}"
+    return settings.frontend_url
+
+
+def _frontend(request: Optional[Request], path: str, **params) -> str:
+    base = _get_frontend_base(request)
+    url = f"{base.rstrip('/')}/{path.lstrip('/')}"
     if params:
         query = "&".join(f"{k}={quote(str(v), safe='')}" for k, v in params.items())
         url = f"{url}?{query}"
     return url
-def _redirect_error(message: str) -> RedirectResponse:
+
+
+def _redirect_error(request: Optional[Request], message: str) -> RedirectResponse:
     logger.warning("[OAUTH] %s", message)
-    return RedirectResponse(url=_frontend("oauth/callback", error=message))
+    return RedirectResponse(url=_frontend(request, "oauth/callback", error=message))
+
+
 async def _find_or_create_user(
     provider: str,
     email: str,
@@ -86,7 +109,8 @@ async def _find_or_create_user(
     full_name: str = "",
     photo: str = "",
 ) -> tuple[User, bool]:
-    user = await User.find_one(User.email == email)
+    clean_email = (email or "").strip().lower()
+    user = await User.find_one({"email": {"$regex": f"^{re.escape(clean_email)}$", "$options": "i"}})
 
     if user is None:
         name_parts = (full_name or "").split()
@@ -96,7 +120,7 @@ async def _find_or_create_user(
         user = User(
             first_name=fname or "New",
             last_name=lname or "Member",
-            email=email,
+            email=clean_email,
             phone_number="",
             password_hash=hash_password(secrets.token_urlsafe(32)),
             email_verified=True,
@@ -109,10 +133,12 @@ async def _find_or_create_user(
             auth_providers=[provider],
         )
         await user.insert()
-        logger.info("[OAUTH] Created new user %s via %s", email, provider)
+        logger.info("[OAUTH] Created new user %s via %s", clean_email, provider)
         return user, True
 
     user.email_verified = True
+    if user.auth_providers is None:
+        user.auth_providers = ["email"] if user.password_hash else []
     if provider not in user.auth_providers:
         user.auth_providers.append(provider)
     if photo and not user.profile_photo:
@@ -123,14 +149,22 @@ async def _find_or_create_user(
         user.last_name = last_name or "Member"
     user.updated_at = datetime.utcnow()
     await user.save()
-    logger.info("[OAUTH] Existing user %s signed in via %s", email, provider)
+    logger.info("[OAUTH] Existing user %s signed in via %s (providers: %s)", clean_email, provider, user.auth_providers)
     return user, False
+
+
 async def _complete_oauth_login(
-    provider: str, email: str, first_name: str, last_name: str, full_name: str, photo: str
+    request: Request,
+    provider: str,
+    email: str,
+    first_name: str,
+    last_name: str,
+    full_name: str,
+    photo: str,
 ) -> RedirectResponse:
     email = (email or "").strip().lower()
     if not email:
-        return _redirect_error(f"{provider.title()} did not return an email address")
+        return _redirect_error(request, f"{provider.title()} did not return an email address")
 
     user, _ = await _find_or_create_user(
         provider=provider,
@@ -141,14 +175,21 @@ async def _complete_oauth_login(
         photo=photo or "",
     )
     token = create_access_token(str(user.id))
-    return RedirectResponse(url=_frontend("oauth/callback", token=token))
+    return RedirectResponse(url=_frontend(request, "oauth/callback", token=token))
 @router.get("/google/login")
 async def google_login(request: Request):
     if not _is_configured("google"):
         return _redirect_error(
+            request,
             "Google sign-in is not configured yet. Add GOOGLE_CLIENT_ID and "
             "GOOGLE_CLIENT_SECRET to backend/.env."
         )
+    referer = request.headers.get("referer") or request.headers.get("origin")
+    if referer:
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            request.session["frontend_origin"] = f"{parsed.scheme}://{parsed.netloc}"
+
     redirect_uri = f"http://localhost:{settings.port}/api/oauth/google/callback"
     logger.info("[OAUTH] Google login redirect_uri=%s", redirect_uri)
     try:
@@ -158,6 +199,7 @@ async def google_login(request: Request):
     except Exception as exc:
         logger.exception("[OAUTH] Google authorize_redirect failed")
         return _redirect_error(
+            request,
             f"Could not reach Google for sign-in: {exc}"
         )
 @router.get("/google/callback", name="google_callback")
@@ -166,13 +208,14 @@ async def google_callback(request: Request):
         token = await oauth.google.authorize_access_token(request)
     except OAuthError as exc:
         logger.warning("[OAUTH] Google OAuthError: %s - %s", exc.error, exc.description)
-        return _redirect_error(f"Google sign-in failed: {exc.error or exc.description}")
+        return _redirect_error(request, f"Google sign-in failed: {exc.error or exc.description}")
     except Exception as exc:
         logger.exception("[OAUTH] Google token exchange failed")
-        return _redirect_error(f"Google sign-in failed: {exc}")
+        return _redirect_error(request, f"Google sign-in failed: {exc}")
 
     userinfo = token.get("userinfo") or {}
     return await _complete_oauth_login(
+        request=request,
         provider="google",
         email=userinfo.get("email") or "",
         first_name=userinfo.get("given_name") or "",
@@ -184,9 +227,16 @@ async def google_callback(request: Request):
 async def facebook_login(request: Request):
     if not _is_configured("facebook"):
         return _redirect_error(
+            request,
             "Facebook sign-in is not configured yet. Add FACEBOOK_CLIENT_ID and "
             "FACEBOOK_CLIENT_SECRET to backend/.env."
         )
+    referer = request.headers.get("referer") or request.headers.get("origin")
+    if referer:
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            request.session["frontend_origin"] = f"{parsed.scheme}://{parsed.netloc}"
+
     redirect_uri = f"http://localhost:{settings.port}/api/oauth/facebook/callback"
     try:
         return await oauth.facebook.authorize_redirect(
@@ -195,6 +245,7 @@ async def facebook_login(request: Request):
     except Exception as exc:
         logger.exception("[OAUTH] Facebook authorize_redirect failed")
         return _redirect_error(
+            request,
             f"Could not reach Facebook for sign-in: {exc}"
         )
 @router.get("/facebook/callback", name="facebook_callback")
@@ -203,8 +254,8 @@ async def facebook_callback(request: Request):
     if not code:
         error = request.query_params.get("error")
         if error:
-            return _redirect_error(f"Facebook sign-in failed: {error}")
-        return _redirect_error("Facebook did not return an authorization code")
+            return _redirect_error(request, f"Facebook sign-in failed: {error}")
+        return _redirect_error(request, "Facebook did not return an authorization code")
 
     redirect_uri = f"http://localhost:{settings.port}/api/oauth/facebook/callback"
 
@@ -227,6 +278,7 @@ async def facebook_callback(request: Request):
 
     if token_resp.status_code != 200:
         return _redirect_error(
+            request,
             f"Facebook token exchange failed: HTTP {token_resp.status_code}"
         )
 
@@ -238,11 +290,11 @@ async def facebook_callback(request: Request):
     if "error" in token:
         fb_err = token["error"]
         msg = fb_err.get("message", fb_err) if isinstance(fb_err, dict) else fb_err
-        return _redirect_error(f"Facebook sign-in failed: {msg}")
+        return _redirect_error(request, f"Facebook sign-in failed: {msg}")
 
     access_token = token.get("access_token")
     if not access_token:
-        return _redirect_error("Facebook did not return an access token")
+        return _redirect_error(request, "Facebook did not return an access token")
 
     async with httpx.AsyncClient() as client:
         me_resp = await client.get(
@@ -257,6 +309,7 @@ async def facebook_callback(request: Request):
 
     if me_resp.status_code != 200:
         return _redirect_error(
+            request,
             f"Could not fetch Facebook profile: HTTP {me_resp.status_code}"
         )
 
@@ -265,6 +318,7 @@ async def facebook_callback(request: Request):
     email = me.get("email") or ""
     if not email:
         return _redirect_error(
+            request,
             "Your Facebook account has no public email address. Make sure your "
             "Facebook email is set to public, then try again."
         )
@@ -275,6 +329,7 @@ async def facebook_callback(request: Request):
     photo = (me.get("picture") or {}).get("data", {}).get("url") or ""
 
     return await _complete_oauth_login(
+        request=request,
         provider="facebook",
         email=email,
         first_name=first_name,

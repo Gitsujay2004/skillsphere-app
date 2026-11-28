@@ -376,7 +376,7 @@ export function useRecording({
         .then(async () => {
           if (uploadStoppedRef.current) return;
           try {
-            await api.uploadRecordingChunk(liveSessionId, fd, { keepalive: true });
+            await api.uploadRecordingChunk(liveSessionId, fd, { silent: true });
           } catch (err) {
             chunkUploadErrorRef.current = err;
             console.warn("[Recording] chunk upload failed:", err);
@@ -741,7 +741,7 @@ export function useRecording({
               chunkIndexRef.current,
               duration
             );
-            result = await api.finalizeRecording(liveSessionId, fd, options);
+            result = await api.finalizeRecording(liveSessionId, fd, { ...options, silent: true });
           } catch (finalizeErr) {
             console.warn("[Recording] finalize failed, falling back to full upload:", finalizeErr);
             result = await uploadLegacy();

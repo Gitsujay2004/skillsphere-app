@@ -2444,7 +2444,7 @@ export default function LiveClassroom() {
         if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
         if (customLabel) fd.append("label", customLabel);
 
-        const res = await api.uploadScreenSnapshot(liveSessionId, fd);
+        const res = await api.uploadScreenSnapshot(liveSessionId, fd, { silent: source === "auto" });
         debugLog("[Snapshot] screen snapshot saved:", {
           offset_seconds: offset,
           bytes: blob.size,
@@ -2512,7 +2512,7 @@ export default function LiveClassroom() {
         if (offset !== null) fd.append("offset_seconds", String(offset));
         if (offsetMs !== null) fd.append("t_offset_ms", String(offsetMs));
 
-        const res = await api.uploadScreenSnapshot(liveSessionId, fd);
+        const res = await api.uploadScreenSnapshot(liveSessionId, fd, { silent: source === "auto" });
         if (typeof res?.snapshot?.sequence === "number") {
           snapshotSequenceRef.current = res.snapshot.sequence;
         } else if (!res?.duplicate) {

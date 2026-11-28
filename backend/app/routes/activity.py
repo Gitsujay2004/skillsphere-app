@@ -1,5 +1,6 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Optional
+from bson import ObjectId
 
 from fastapi import APIRouter, Depends
 from beanie.operators import In
@@ -8,6 +9,7 @@ from app.models.user import User
 from app.models.session import Session
 from app.models.match_request import MatchRequest
 from app.models.chat import Chat, Message
+from app.models.live_session import LiveSession
 from app.core.security import get_current_user
 
 router = APIRouter()
@@ -27,8 +29,11 @@ def _iso(dt: Optional[datetime]) -> Optional[str]:
 
 
 async def _user_brief(user_id):
+    if not user_id:
+        return {"id": "", "name": "Unknown", "profile_photo": None}
     try:
-        u = await User.get(user_id)
+        oid = ObjectId(str(user_id))
+        u = await User.get(oid)
         if u:
             return {
                 "id": str(u.id),
@@ -40,6 +45,31 @@ async def _user_brief(user_id):
     return {"id": str(user_id), "name": "Unknown", "profile_photo": None}
 
 
+def _get_live_session_date(ls: LiveSession, status: str) -> datetime:
+    """Return the true business event timestamp for a live session.
+
+    Never uses ``updated_at`` because background workers (such as notes
+    reconciliation and heartbeats) bump ``updated_at`` on old sessions, which
+    falsely pulls them into 'Just now'.
+    """
+    if status == "completed":
+        if ls.ended_at:
+            return ls.ended_at
+        leave_times = [
+            a.get("leave_time")
+            for a in (ls.attendance or [])
+            if isinstance(a.get("leave_time"), datetime)
+        ]
+        if leave_times:
+            return max(leave_times)
+        if ls.scheduled_time:
+            return ls.scheduled_time + timedelta(minutes=ls.duration_minutes or 30)
+        return ls.created_at
+    if status == "live":
+        return ls.class_started_at or ls.scheduled_time or ls.created_at
+    return ls.scheduled_time or ls.created_at
+
+
 @router.get("")
 async def recent_activity(
     limit: int = 30,
@@ -49,71 +79,100 @@ async def recent_activity(
 
     Unlike the old session-only history, this pulls from the sessions,
     live_sessions, match_requests, messages and resume collections so that every
-    kind of user action surfaces in the "Recent Activity" feed.
+    kind of user action surfaces in the "Recent Activity" feed accurately and
+    in true chronological order.
     """
     uid = user.id
     activity = []
 
-    # ── completed regular sessions (teacher or learner) ──────────────
-    as_teacher = await Session.find(
-        Session.teacher_id == uid,
-        Session.status == "completed",
-    ).sort(-Session.updated_at).limit(20).to_list()
-    as_learner = await Session.find(
-        Session.learner_id == uid,
-        Session.status == "completed",
-    ).sort(-Session.updated_at).limit(20).to_list()
+    # ── 1. live sessions (completed, live, or upcoming) ───────────────
+    from app.routes.live_sessions import (
+        _decode_live_session,
+        _find_user_live_sessions,
+        _compute_effective_status,
+    )
 
-    for s, role in [(x, "teacher") for x in as_teacher] + [(x, "learner") for x in as_learner]:
+    seen_ls = set()
+    raw_docs = await _find_user_live_sessions(uid)
+    for raw in raw_docs:
+        ls = _decode_live_session(raw)
+        if ls is None or str(ls.id) in seen_ls:
+            continue
+        seen_ls.add(str(ls.id))
+
+        if str(ls.teacher_id) == str(ls.student_id):
+            continue
+
+        status = _compute_effective_status(ls)
+        if status in ("cancelled", "expired"):
+            # Do not show expired unattended sessions as active recent activities
+            continue
+
+        other_id = ls.student_id if str(ls.teacher_id) == str(uid) else ls.teacher_id
+        other = await _user_brief(other_id)
+        dt = _get_live_session_date(ls, status)
+
+        if status == "completed":
+            act_type = "live_session_completed"
+            title = f"Completed live {ls.skill} session with {other['name']}"
+        elif status == "live":
+            act_type = "live_session_completed"
+            title = f"Live {ls.skill} session with {other['name']} is in progress"
+        else:
+            act_type = "live_session_scheduled"
+            title = f"Scheduled live {ls.skill} session with {other['name']}"
+
+        score = ls.engagement_score
+        if score is not None and 0 < score <= 10:
+            score = round(score * 10, 1)
+
+        activity.append({
+            "id": f"live_{ls.id}",
+            "type": act_type,
+            "title": title,
+            "link": f"/classroom/{ls.id}",
+            "skill": ls.skill,
+            "other_user": other,
+            "engagement_score": score,
+            "created_at": _iso(dt),
+            "_dt": dt,
+        })
+
+    # ── 2. regular sessions (completed or scheduled) ─────────────────
+    sessions = await Session.find(
+        {"$or": [{"teacher_id": uid}, {"learner_id": uid}]}
+    ).sort(-Session.created_at).limit(20).to_list()
+
+    for s in sessions:
         if str(s.teacher_id) == str(s.learner_id):
             continue
+        if s.status in ("cancelled", "no-show"):
+            continue
+
+        role = "teacher" if str(s.teacher_id) == str(uid) else "learner"
         other_id = s.learner_id if role == "teacher" else s.teacher_id
         other = await _user_brief(other_id)
+
+        dt = s.scheduled_time or s.created_at
+        act_type = "session_completed" if s.status == "completed" else "session_scheduled"
+        title = (
+            f"Completed {s.skill} session with {other['name']}"
+            if s.status == "completed"
+            else f"Scheduled {s.skill} session with {other['name']}"
+        )
         activity.append({
             "id": f"session_{s.id}",
-            "type": "session_completed",
-            "title": f"Completed {s.skill} session with {other['name']}",
+            "type": act_type,
+            "title": title,
             "link": f"/session/{s.id}",
             "skill": s.skill,
             "other_user": other,
             "engagement_score": None,
-            "created_at": _iso(s.updated_at),
+            "created_at": _iso(dt),
+            "_dt": dt,
         })
 
-    # ── live sessions (scheduled or completed, teacher or student) ────
-    from app.routes.live_sessions import _decode_live_session, _find_user_live_sessions
-
-    seen_ls = set()
-    live_sessions = []
-    for ls in (_decode_live_session(d) for d in await _find_user_live_sessions(uid)):
-        if ls is not None and ls.id not in seen_ls:
-            seen_ls.add(ls.id)
-            live_sessions.append(ls)
-    live_sessions.sort(key=lambda s: s.updated_at or s.created_at, reverse=True)
-    live_sessions = live_sessions[:20]
-
-    for ls in live_sessions:
-        if str(ls.teacher_id) == str(ls.student_id):
-            continue
-        other_id = ls.student_id if ls.teacher_id == uid else ls.teacher_id
-        other = await _user_brief(other_id)
-        completed = ls.status == "completed"
-        activity.append({
-            "id": f"live_{ls.id}",
-            "type": "live_session_completed" if completed else "live_session_scheduled",
-            "title": (
-                f"Completed live {ls.skill} session with {other['name']}"
-                if completed else
-                f"Scheduled live {ls.skill} session with {other['name']}"
-            ),
-            "link": f"/classroom/{ls.id}",
-            "skill": ls.skill,
-            "other_user": other,
-            "engagement_score": ls.engagement_score,
-            "created_at": _iso(ls.updated_at if completed else ls.created_at),
-        })
-
-    # ── match requests sent and received ─────────────────────────────
+    # ── 3. match requests sent and received ──────────────────────────
     sent = await MatchRequest.find(
         MatchRequest.from_user_id == uid,
     ).sort(-MatchRequest.created_at).limit(20).to_list()
@@ -134,6 +193,7 @@ async def recent_activity(
             "other_user": other,
             "engagement_score": None,
             "created_at": _iso(r.created_at),
+            "_dt": r.created_at,
         })
 
     for r in received:
@@ -149,33 +209,47 @@ async def recent_activity(
             "other_user": other,
             "engagement_score": None,
             "created_at": _iso(r.created_at),
+            "_dt": r.created_at,
         })
 
-    # ── chat messages the user sent ──────────────────────────────────
-    msgs = await Message.find(
-        Message.sender_id == uid,
-        In(Message.message_type, ["text", "image", "file"]),
-    ).sort(-Message.created_at).limit(20).to_list()
-
-    for m in msgs:
-        chat = await Chat.get(m.chat_id)
-        if not chat:
+    # ── 4. chat messages (latest per conversation) ───────────────────
+    chats = await Chat.find({"participants": uid}).to_list()
+    for c in chats:
+        last_msg = (
+            await Message.find(
+                Message.chat_id == c.id,
+                In(Message.message_type, ["text", "image", "file"]),
+            )
+            .sort(-Message.created_at)
+            .first_or_none()
+        )
+        if not last_msg:
             continue
-        other_id = next((p for p in chat.participants if p != uid), None)
-        other = await _user_brief(other_id) if other_id is not None else None
-        label = {"image": "an image", "file": "a file"}.get(m.message_type, "a message")
+
+        other_id = next((p for p in c.participants if str(p) != str(uid)), None)
+        other = await _user_brief(other_id) if other_id else None
+        is_sent = str(last_msg.sender_id) == str(uid)
+        label = {"image": "an image", "file": "a file"}.get(
+            last_msg.message_type, "a message"
+        )
+        title = (
+            f"Sent {label} to {other['name'] if other else 'someone'}"
+            if is_sent
+            else f"Received {label} from {other['name'] if other else 'someone'}"
+        )
         activity.append({
-            "id": f"msg_{m.id}",
-            "type": "message_sent",
-            "title": f"Sent {label} to {other['name'] if other else 'someone'}",
-            "link": f"/chat/{m.chat_id}",
-            "skill": chat.skill,
+            "id": f"msg_{last_msg.id}",
+            "type": "message_sent" if is_sent else "message_received",
+            "title": title,
+            "link": f"/chat/{c.id}",
+            "skill": c.skill,
             "other_user": other,
             "engagement_score": None,
-            "created_at": _iso(m.created_at),
+            "created_at": _iso(last_msg.created_at),
+            "_dt": last_msg.created_at,
         })
 
-    # ── resume analysis ──────────────────────────────────────────────
+    # ── 5. resume analysis ───────────────────────────────────────────
     if user.resume_analysis_updated_at:
         activity.append({
             "id": "resume_analysis",
@@ -186,8 +260,12 @@ async def recent_activity(
             "other_user": None,
             "engagement_score": None,
             "created_at": _iso(user.resume_analysis_updated_at),
+            "_dt": user.resume_analysis_updated_at,
         })
 
-    activity.sort(key=lambda a: a["created_at"] or "", reverse=True)
+    # ── sort by real event time descending ───────────────────────────
+    activity.sort(key=lambda a: a["_dt"] or datetime.min, reverse=True)
+    for a in activity:
+        del a["_dt"]
 
     return {"activity": activity[: max(1, min(limit, 50))]}

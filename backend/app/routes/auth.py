@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import random
+import re
 import secrets
 from datetime import datetime, timedelta
 from urllib.parse import urlparse
@@ -267,13 +268,38 @@ async def register(body: RegisterRequest):
 
 @router.post("/login")
 async def login(body: LoginRequest):
-    user = await User.find_one(User.email == body.email)
+    email_clean = body.email.strip().lower()
+    user = await User.find_one({"email": {"$regex": f"^{re.escape(email_clean)}$", "$options": "i"}})
     if user:
         providers = user.auth_providers or []
-        if not user.password_hash or "email" not in providers:
-            if "google" in providers:
+
+        # If user has a password and entered the correct password, authenticate successfully!
+        if user.password_hash and verify_password(body.password, user.password_hash):
+            if "email" not in providers:
+                providers.append("email")
+                user.auth_providers = providers
+                await user.save()
+            token = create_access_token(str(user.id))
+            return {
+                "access_token": token,
+                "token_type": "bearer",
+                "user": {
+                    "id": str(user.id),
+                    "name": user.name,
+                    "first_name": user.first_name,
+                    "last_name": user.last_name,
+                    "email": user.email,
+                    "phone_number": user.phone_number,
+                    "email_verified": user.email_verified,
+                    "profile_complete": user.profile_complete,
+                },
+            }
+
+        # If password check failed or user only signed up via social login:
+        if "email" not in providers and ("google" in providers or "facebook" in providers):
+            if "google" in providers and "facebook" not in providers:
                 error_code, provider_label = "GOOGLE_ACCOUNT_NO_PASSWORD", "Google"
-            elif "facebook" in providers:
+            elif "facebook" in providers and "google" not in providers:
                 error_code, provider_label = "FACEBOOK_ACCOUNT_NO_PASSWORD", "Facebook"
             else:
                 error_code, provider_label = "SOCIAL_ACCOUNT_NO_PASSWORD", "social login"
@@ -289,11 +315,9 @@ async def login(body: LoginRequest):
                 },
             )
 
-        if not verify_password(body.password, user.password_hash):
-            raise HTTPException(status_code=401, detail="Invalid email or password")
-
-    if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password")
+
+    raise HTTPException(status_code=401, detail="Invalid email or password")
 
     token = create_access_token(str(user.id))
     return {

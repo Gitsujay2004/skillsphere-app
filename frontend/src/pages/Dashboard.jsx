@@ -56,6 +56,10 @@ const ACTIVITY_CONFIG = {
     Icon: GraduationCap,
     color: "bg-brand-100 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400",
   },
+  session_scheduled: {
+    Icon: Calendar,
+    color: "bg-brand-100 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400",
+  },
   live_session_scheduled: {
     Icon: Calendar,
     color: "bg-mint-100 dark:bg-mint-900/30 text-mint-600 dark:text-mint-400",
@@ -75,6 +79,10 @@ const ACTIVITY_CONFIG = {
   message_sent: {
     Icon: MessageSquare,
     color: "bg-sky-100 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400",
+  },
+  message_received: {
+    Icon: MessageSquare,
+    color: "bg-indigo-100 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400",
   },
   resume_analyzed: {
     Icon: FileText,
@@ -193,6 +201,11 @@ function RecommendedCard({ match }) {
 }
 
 function ActivityItem({ Icon, color, text, time, engagementScore }) {
+  const normalizedScore =
+    engagementScore != null && engagementScore <= 10 && engagementScore > 0
+      ? engagementScore * 10
+      : engagementScore;
+
   return (
     <div className="flex items-start gap-3 py-3">
       <div className={`w-9 h-9 rounded-lg ${color} flex items-center justify-center flex-shrink-0 mt-0.5`}>
@@ -201,15 +214,15 @@ function ActivityItem({ Icon, color, text, time, engagementScore }) {
       <div className="min-w-0 flex-1">
         <div className="flex items-start justify-between gap-2">
           <p className="text-sm font-medium text-stone-900 dark:text-stone-100 line-clamp-2 sm:truncate">{text}</p>
-          {engagementScore != null && (
+          {normalizedScore != null && (
             <span className={`flex-shrink-0 mt-0.5 text-[10px] font-bold px-1.5 py-0.5 rounded-full ${
-              engagementScore >= 70
+              normalizedScore >= 70
                 ? "bg-mint-100 dark:bg-mint-900/30 text-mint-700 dark:text-mint-400"
-                : engagementScore >= 40
+                : normalizedScore >= 40
                 ? "bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-400"
                 : "bg-rose-100 dark:bg-rose-900/30 text-rose-700 dark:text-rose-400"
             }`}>
-              {Math.round(engagementScore)}%
+              {Math.round(normalizedScore)}%
             </span>
           )}
         </div>
@@ -646,8 +659,7 @@ export default function Dashboard() {
               <>
                 {history.slice(0, 6).map((h) => {
                   const cfg = ACTIVITY_CONFIG[h.type] || ACTIVITY_CONFIG.default;
-                  const liveMatch = liveSessionsMap[h.skill + "|" + (h.other_user?.name || "")];
-                  const engagementScore = h.engagement_score != null ? h.engagement_score : liveMatch?.engagement_score;
+                  const engagementScore = h.type?.startsWith("live_session") ? h.engagement_score : null;
                   return (
                     <Link key={h.id} to={h.link || `/session/${h.id}`} className="block px-4 sm:px-5 hover:bg-stone-50 dark:hover:bg-stone-800/60 transition-colors duration-200">
                       <ActivityItem
