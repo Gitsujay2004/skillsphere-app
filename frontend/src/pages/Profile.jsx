@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useId, Fragment } from "react";
 import { useParams, Link, useNavigate, useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
-import { api } from "../lib/api.js";
+import { api, resolveApiUrl } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card from "../ui/Card.jsx";
 import Avatar from "../ui/Avatar.jsx";
@@ -102,7 +102,7 @@ function CertificateLinks({ certs, label }) {
       <p className="text-xs font-medium text-stone-400 dark:text-stone-500 mb-1.5">{label}:</p>
       <div className="flex flex-wrap gap-2">
         {certs.map((c, i) => (
-          <a key={i} href={c.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2.5 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
+          <a key={i} href={resolveApiUrl(c.url)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2.5 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
             <FileText size={14} />
             {c.title || `Certificate ${i + 1}`}
           </a>
@@ -121,7 +121,7 @@ function SkillCard({ skill, reviews }) {
       <div className="h-1 bg-gradient-to-r from-brand-500 via-violet-400 to-coral-400" />
       {skill.demo_video_url ? (
         <div className="bg-black">
-          <video src={skill.demo_video_url} controls preload="metadata" className="w-full aspect-video max-h-[440px] object-cover bg-black" />
+          <video src={resolveApiUrl(skill.demo_video_url)} controls preload="metadata" className="w-full aspect-video max-h-[440px] object-cover bg-black" />
         </div>
       ) : (
         <div className="aspect-video bg-stone-100 dark:bg-stone-800 flex items-center justify-center">
@@ -857,7 +857,7 @@ export default function Profile() {
             </div>
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium text-stone-900 dark:text-stone-100 truncate">Current Resume</p>
-              <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View uploaded file</a>
+              <a href={resolveApiUrl(profile.resume_url)} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View uploaded file</a>
             </div>
           </div>
           <div className="flex gap-2 flex-wrap">
@@ -890,7 +890,7 @@ export default function Profile() {
           </div>
           <div className="min-w-0 flex-1">
             <p className="text-sm font-medium text-stone-900 dark:text-stone-100">Resume uploaded</p>
-            <a href={profile.resume_url} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View file</a>
+            <a href={resolveApiUrl(profile.resume_url)} target="_blank" rel="noreferrer" className="text-xs text-brand-600 dark:text-brand-400 hover:underline">View file</a>
           </div>
           {isOwnProfile && <Link to="/resume-analyser" className="btn-primary !py-1.5 !px-3 !text-xs">Analyze Resume</Link>}
         </div>

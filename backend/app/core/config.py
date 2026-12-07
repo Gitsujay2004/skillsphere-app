@@ -116,6 +116,9 @@ class Settings(BaseSettings):
         if (BACKEND_DIR.parent / "frontend" / "certs" / "cert.pem").exists()
         else "http://localhost:5173"
     )
+    # Deployed backend origin (e.g. https://skillsphere-app-gcuh.onrender.com)
+    # for OAuth provider callback URIs; falls back to request host or localhost.
+    backend_url: str = ""
 
     # SMS delivery (Twilio) — phone OTP verification. Leave the SID/token
     # empty to fall back to console logging of the OTP (dev mode).

@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
-import { api } from "../lib/api.js";
+import { api, resolveApiUrl } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Card, { CardBody } from "../ui/Card.jsx";
 import Button from "../ui/Button.jsx";
@@ -40,7 +40,7 @@ function CertificateList({ certs, label }) {
       <p className="text-xs text-stone-400 dark:text-stone-500 mb-1">{label}:</p>
       <div className="flex flex-wrap gap-2">
         {certs.map((c, i) => (
-          <a key={i} href={c.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
+          <a key={i} href={resolveApiUrl(c.url)} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-xs bg-brand-50 dark:bg-brand-900/30 text-brand-600 dark:text-brand-400 px-2 py-1 rounded-lg hover:bg-brand-100 dark:hover:bg-brand-900/50 transition">
             <FileText size={18} />
             {c.title || `Certificate ${i + 1}`}
           </a>
@@ -323,7 +323,7 @@ export default function Skills() {
                     </div>
                   </div>
                   <div className="text-xs text-stone-500 dark:text-stone-400 space-y-1">
-                    <p>Demo: {s.demo_video_url ? <a href={s.demo_video_url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a> : <span className="text-stone-400 dark:text-stone-500">Not uploaded (optional)</span>}</p>
+                    <p>Demo: {s.demo_video_url ? <a href={resolveApiUrl(s.demo_video_url)} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a> : <span className="text-stone-400 dark:text-stone-500">Not uploaded (optional)</span>}</p>
                     <CertificateList certs={s.certificates} label="Certificates" />
                     <CertificateList certs={s.experience_certificates} label="Experience Certificates" />
                     {(!s.certificates || s.certificates.length === 0) && <p>Certificates: <span className="text-stone-400 dark:text-stone-500">None</span></p>}
@@ -508,7 +508,7 @@ export default function Skills() {
             {/* Demo video */}
             <div>
               <FileInput label="Replace demo video (Optional)" accept="video/*" hint="Recommended for better AI matching. MP4, WebM, or OGG. Max 50 MB." onChange={(e) => setEditVideo(e.target.files?.[0] || null)} />
-              {editing.demo_video_url && !editVideo && <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">Current: <a href={editing.demo_video_url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a></p>}
+              {editing.demo_video_url && !editVideo && <p className="text-xs text-stone-400 dark:text-stone-500 mt-1">Current: <a href={resolveApiUrl(editing.demo_video_url)} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">View video</a></p>}
             </div>
 
             {/* Existing certificates */}
@@ -520,7 +520,7 @@ export default function Skills() {
                     <div key={i} className="flex items-center gap-2 text-xs">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer">
                         <input type="checkbox" checked={editRemoveCerts.includes(i)} onChange={() => toggleRemoveCert(i)} className="rounded border-stone-300 dark:border-stone-600 dark:bg-stone-700" />
-                        <a href={c.url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">{c.title || `Certificate ${i + 1}`}</a>
+                        <a href={resolveApiUrl(c.url)} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">{c.title || `Certificate ${i + 1}`}</a>
                       </label>
                     </div>
                   ))}
@@ -541,7 +541,7 @@ export default function Skills() {
                     <div key={i} className="flex items-center gap-2 text-xs">
                       <label className="inline-flex items-center gap-1.5 cursor-pointer">
                         <input type="checkbox" checked={editRemoveExpCerts.includes(i)} onChange={() => toggleRemoveExpCert(i)} className="rounded border-stone-300 dark:border-stone-600 dark:bg-stone-700" />
-                        <a href={c.url} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">{c.title || `Experience Cert ${i + 1}`}</a>
+                        <a href={resolveApiUrl(c.url)} target="_blank" rel="noreferrer" className="text-brand-600 dark:text-brand-400 hover:underline">{c.title || `Experience Cert ${i + 1}`}</a>
                       </label>
                     </div>
                   ))}

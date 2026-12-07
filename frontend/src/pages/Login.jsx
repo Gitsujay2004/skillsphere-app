@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
+import { api } from "../lib/api.js";
 import AuthShell, { OrDivider, SocialButtons, GoogleIcon } from "../components/AuthShell.jsx";
 import Button from "../ui/Button.jsx";
 import Input from "../ui/Input.jsx";
@@ -35,11 +36,11 @@ export default function Login() {
   }
 
   const handleGoogleLogin = () => {
-    window.location.href = "/api/oauth/google/login";
+    window.location.href = api.oauthLoginUrl("google");
   };
 
   const handleFacebookLogin = () => {
-    window.location.href = "/api/oauth/facebook/login";
+    window.location.href = api.oauthLoginUrl("facebook");
   };
 
   return (

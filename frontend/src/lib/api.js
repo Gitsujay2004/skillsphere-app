@@ -2,7 +2,31 @@ import { parsePdfResponse } from "./downloadFilename.mjs";
 import { showError } from "./toast.js";
 import { friendlyNotification } from "./notification.mjs";
 
-const BASE = "/api";
+const API_ORIGIN = (
+  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_API_ORIGIN) ||
+  ""
+).replace(/\/+$/, "");
+
+const BASE = `${API_ORIGIN}/api`;
+
+function wsBase() {
+  if (API_ORIGIN) {
+    const parsed = new URL(API_ORIGIN);
+    const protocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+    return `${protocol}//${parsed.host}/api`;
+  }
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${protocol}//${window.location.host}/api`;
+}
+
+export function resolveApiUrl(path) {
+  if (!path) return "";
+  if (/^https?:\/\//i.test(path) || path.startsWith("data:") || path.startsWith("blob:")) {
+    return path;
+  }
+  if (!API_ORIGIN) return path;
+  return `${API_ORIGIN}${path.startsWith("/") ? "" : "/"}${path}`;
+}
 
 function getToken() {
   return localStorage.getItem("token");
@@ -285,10 +309,10 @@ export const api = {
   uploadChatFile: (chatId, formData) => uploadRequest("POST", `/chat/${chatId}/upload`, formData),
   getChatNotes: (chatId) => request("GET", `/chat/${chatId}/notes`, undefined, { silent: true }),
   updateChatNotes: (chatId, notes) => request("PUT", `/chat/${chatId}/notes`, { notes }),
-  chatWsUrl: (chatId, token) => {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}/api/chat/ws/${chatId}?token=${token}`;
-  },
+  oauthLoginUrl: (provider) => resolveApiUrl(`/api/oauth/${provider}/login`),
+
+  chatWsUrl: (chatId, token) =>
+    `${wsBase()}/chat/ws/${chatId}?token=${token}`,
 
   // Sessions
   listSessions: () => request("GET", "/sessions"),
@@ -303,10 +327,8 @@ export const api = {
     request("PUT", `/sessions/${sessionId}/practice-review`, { practice_feedback, practice_reviewed }),
   submitReview: (sessionId, rating, feedback_text) =>
     request("POST", `/sessions/${sessionId}/review`, { rating, feedback_text }),
-  signalWsUrl: (sessionId, token) => {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}/api/sessions/ws/${sessionId}/signal?token=${token}`;
-  },
+  signalWsUrl: (sessionId, token) =>
+    `${wsBase()}/sessions/ws/${sessionId}/signal?token=${token}`,
 
   // Availability
   updateAvailability: (availability) =>
@@ -352,10 +374,8 @@ export const api = {
     request("PUT", `/live-sessions/${id}/status`, { status }),
   submitLiveSessionReview: (id, rating, feedback_text) =>
     request("POST", `/live-sessions/${id}/review`, { rating, feedback_text }),
-  classroomWsUrl: (liveSessionId, token) => {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${protocol}//${window.location.host}/api/live-sessions/ws/${liveSessionId}/classroom?token=${token}`;
-  },
+  classroomWsUrl: (liveSessionId, token) =>
+    `${wsBase()}/live-sessions/ws/${liveSessionId}/classroom?token=${token}`,
 
   // Recording & Snapshots (GridFS, participant-authorized)
   recordingStreamUrl: (liveSessionId) => {
@@ -428,7 +448,7 @@ export const api = {
     request("GET", `/live-sessions/${liveSessionId}/notes/status`, undefined, { silent: true }),
   cancelSessionNotes: (liveSessionId) =>
     request("POST", `/live-sessions/${liveSessionId}/notes/cancel`),
-  notesPdfUrl: (liveSessionId) => `/api/live-sessions/${liveSessionId}/notes/pdf`,
+  notesPdfUrl: (liveSessionId) => resolveApiUrl(`/api/live-sessions/${liveSessionId}/notes/pdf`),
   downloadSessionNotesPdf: async (liveSessionId) =>
     binaryRequest(
       `/live-sessions/${liveSessionId}/notes/pdf?tz_offset_minutes=${new Date().getTimezoneOffset()}`,

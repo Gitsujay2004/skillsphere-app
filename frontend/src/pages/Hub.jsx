@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Play, Video, X, BookOpen, GraduationCap, Users, Search, Star } from "lucide-react";
 import { useAuth } from "../context/AuthContext.jsx";
-import { api } from "../lib/api.js";
+import { api, resolveApiUrl } from "../lib/api.js";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import NotesDownloadButton from "../components/NotesDownloadButton.jsx";
 import RateSessionModal from "../components/RateSessionModal.jsx";
@@ -351,7 +351,7 @@ function TeachingTab({ refreshKey = 0 }) {
                   {/* Video thumbnail */}
                   {s.demo_video_url ? (
                     <div className="relative bg-stone-900 h-36 flex items-center justify-center">
-                      <video src={s.demo_video_url} className="w-full h-full object-cover" preload="metadata" />
+                      <video src={resolveApiUrl(s.demo_video_url)} className="w-full h-full object-cover" preload="metadata" />
                       <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
                         <Play size={18} />
                       </div>
@@ -381,7 +381,7 @@ function TeachingTab({ refreshKey = 0 }) {
                       </div>
                       {s.certificates?.length > 0 && (
                         <a
-                          href={s.certificates[0].url}
+                          href={resolveApiUrl(s.certificates[0].url)}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="badge badge-success text-[11px]"

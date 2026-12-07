@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext.jsx";
+import { api } from "../lib/api.js";
 import AuthShell, { OrDivider, SocialButtons } from "../components/AuthShell.jsx";
 import Button from "../ui/Button.jsx";
 import Input from "../ui/Input.jsx";
@@ -81,11 +82,11 @@ export default function Register() {
   }
 
   const handleGoogleRegister = () => {
-    window.location.href = "/api/oauth/google/login";
+    window.location.href = api.oauthLoginUrl("google");
   };
 
   const handleFacebookRegister = () => {
-    window.location.href = "/api/oauth/facebook/login";
+    window.location.href = api.oauthLoginUrl("facebook");
   };
 
   return (

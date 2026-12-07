@@ -71,6 +71,16 @@ def _is_configured(provider: str) -> bool:
         else settings.facebook_client_secret
     )
     return bool(client_id and client_secret)
+def _get_backend_callback_url(request: Request, provider: str) -> str:
+    if settings.backend_url:
+        return f"{settings.backend_url.rstrip('/')}/api/oauth/{provider}/callback"
+    forwarded_host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if forwarded_host and not forwarded_host.startswith(("localhost", "127.0.0.1")):
+        proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+        return f"{proto}://{forwarded_host}/api/oauth/{provider}/callback"
+    return f"http://localhost:{settings.port}/api/oauth/{provider}/callback"
+
+
 def _get_frontend_base(request: Optional[Request] = None) -> str:
     if request:
         try:
@@ -190,7 +200,7 @@ async def google_login(request: Request):
         if parsed.scheme and parsed.netloc:
             request.session["frontend_origin"] = f"{parsed.scheme}://{parsed.netloc}"
 
-    redirect_uri = f"http://localhost:{settings.port}/api/oauth/google/callback"
+    redirect_uri = _get_backend_callback_url(request, "google")
     logger.info("[OAUTH] Google login redirect_uri=%s", redirect_uri)
     try:
         return await oauth.google.authorize_redirect(
@@ -237,7 +247,7 @@ async def facebook_login(request: Request):
         if parsed.scheme and parsed.netloc:
             request.session["frontend_origin"] = f"{parsed.scheme}://{parsed.netloc}"
 
-    redirect_uri = f"http://localhost:{settings.port}/api/oauth/facebook/callback"
+    redirect_uri = _get_backend_callback_url(request, "facebook")
     try:
         return await oauth.facebook.authorize_redirect(
             request, redirect_uri, auth_type="reauthenticate"
@@ -257,7 +267,7 @@ async def facebook_callback(request: Request):
             return _redirect_error(request, f"Facebook sign-in failed: {error}")
         return _redirect_error(request, "Facebook did not return an authorization code")
 
-    redirect_uri = f"http://localhost:{settings.port}/api/oauth/facebook/callback"
+    redirect_uri = _get_backend_callback_url(request, "facebook")
 
     async with httpx.AsyncClient() as client:
         token_resp = await client.post(

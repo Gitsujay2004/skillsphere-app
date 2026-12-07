@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useParams, Link, Navigate } from "react-router-dom";
-import { api } from "../lib/api.js";
+import { api, resolveApiUrl } from "../lib/api.js";
 import { useAuth } from "../context/AuthContext.jsx";
 import { useSetTitle } from "../components/ProtectedLayout.jsx";
 import Avatar from "../ui/Avatar.jsx";
@@ -271,10 +271,10 @@ function MessageBubble({ msg, isMe, userId, formatTime }) {
       <div className={`max-w-[85%] lg:max-w-[65%] rounded-2xl shadow-sm hover:shadow-premium-hover transition-all duration-200 ${
         isMe ? "bg-gradient-to-br from-brand-500 to-brand-600 text-white rounded-br-md" : "bg-stone-100 dark:bg-stone-700 text-stone-900 dark:text-stone-100 rounded-bl-md"
       } ${type === "image" ? "p-1 overflow-hidden" : "px-4 py-2.5"}`}>
-        {type === "image" && msg.url && <a href={msg.url} target="_blank" rel="noreferrer"><img src={msg.url} alt={msg.content} className="rounded-xl max-h-64 max-w-full object-cover" /></a>}
+        {type === "image" && msg.url && <a href={resolveApiUrl(msg.url)} target="_blank" rel="noreferrer"><img src={resolveApiUrl(msg.url)} alt={msg.content} className="rounded-xl max-h-64 max-w-full object-cover" /></a>}
         {type === "image" && msg.content && <p className={`text-xs px-3 py-1 ${isMe ? "text-brand-100" : "text-stone-600 dark:text-stone-400"}`}>{msg.content}</p>}
         {type === "file" && (
-          <a href={msg.url} target="_blank" rel="noreferrer" className="flex items-center gap-2 no-underline">
+          <a href={resolveApiUrl(msg.url)} target="_blank" rel="noreferrer" className="flex items-center gap-2 no-underline">
             <File size={18} className="text-stone-400" />
             <div className="min-w-0">
               <p className={`text-sm font-medium truncate ${isMe ? "text-white" : "text-stone-900"}`}>{msg.content}</p>
