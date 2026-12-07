@@ -1,8 +1,9 @@
 import google.generativeai as genai
 from dotenv import load_dotenv
 import os
+from pathlib import Path
 
-load_dotenv()
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
 
 print("=== All available models ===")

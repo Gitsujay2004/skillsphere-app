@@ -165,8 +165,6 @@ skillsphere-app/
 │   ├── .env.example
 │   ├── requirements.txt
 │   ├── pytest.ini
-│   ├── seed_users.py
-│   ├── list_models.py
 │   ├── app/
 │   │   ├── main.py
 │   │   ├── core/
@@ -327,7 +325,7 @@ JWT_SECRET=<generate-a-long-random-value>
 Optional demo data:
 
 ```powershell
-python seed_users.py
+python scripts/seed_users.py
 ```
 
 The seed script creates demo users with the shared demo password `Test@1234`. Do not use seeded accounts in production.
@@ -335,7 +333,7 @@ The seed script creates demo users with the shared demo password `Test@1234`. Do
 List available Gemini models for your key:
 
 ```powershell
-python list_models.py
+python scripts/list_models.py
 ```
 
 ## 11. Frontend setup
@@ -883,27 +881,24 @@ No lint or typecheck scripts are configured in `package.json` or the repository 
 | Command from `backend/` | Purpose |
 | --- | --- |
 | `python -m uvicorn app.main:app --reload --port 8000` | Run API in development |
-| `python seed_users.py` | Seed demo users |
-| `python list_models.py` | List Gemini models available to the configured key |
+| `python scripts/seed_users.py` | Seed demo users |
+| `python scripts/list_models.py` | List Gemini models available to the configured key |
+| `python scripts/check_smtp.py` | Verify SMTP credentials loaded from `backend/.env` |
 | `python -m pytest -q` | Run backend tests |
 
 ### Maintenance scripts
 
-`backend/scripts/` contains one-off diagnostic and data-repair scripts, including:
+`backend/scripts/` contains utility and data-maintenance scripts:
 
 | Script | Purpose |
 | --- | --- |
-| `cleanup_corrupt_users.py` | Inspect or remove corrupt user documents |
+| `seed_users.py` | Create demo accounts for local development |
+| `list_models.py` | List Gemini models available to the configured key |
+| `check_smtp.py` | Standalone SMTP credential and login check |
 | `cleanup_self_referencing_connections.py` | Remove self-referencing connections |
-| `delete_legacy_users.py` | Delete legacy users |
 | `delete_sessions_by_date.py` | Delete sessions in a date range |
-| `diagnose_login.py` | Inspect a stored user for login diagnosis |
-| `diagnose_schedule_connection.py` | Inspect raw match-request documents |
-| `diagnose_env_load.py` | Inspect environment loading |
 | `merge_duplicate_chats.py` | Merge duplicate chats |
-| `attach_manual_recording.py` | Attach a recording file to a live session |
 | `profile_notes_job.py` | Profile notes pipeline work |
-| `test_smtp.py` | Send a test email through configured SMTP |
 
 These scripts can modify or delete data. Review them fully before running against a real database.
 

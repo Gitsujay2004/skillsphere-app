@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { api } from "./api.js";
-import { subscribeToast } from "./toast.js";
+import { api } from "../api.js";
+import { subscribeToast } from "../toast.js";
 
 const originalFetch = globalThis.fetch;
 const originalLocalStorage = globalThis.localStorage;

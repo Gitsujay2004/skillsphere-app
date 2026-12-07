@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { subscribeToast, showToast, showError, showSuccess } from "./toast.js";
+import { subscribeToast, showToast, showError, showSuccess } from "../toast.js";
 
 test("toast subscribe receives queued then live messages", () => {
   // queue before subscribe

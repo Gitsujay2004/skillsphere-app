@@ -5,7 +5,7 @@ import {
   inferNotificationCategory,
   notificationDuration,
   sanitizeNotificationText,
-} from "./notification.mjs";
+} from "../notification.mjs";
 
 test("sanitizeNotificationText removes raw technical details", () => {
   const text = sanitizeNotificationText(

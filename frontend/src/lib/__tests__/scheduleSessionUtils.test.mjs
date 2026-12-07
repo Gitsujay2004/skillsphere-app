@@ -7,7 +7,7 @@ import {
   resolveTeachingSkill,
   buildSkillOptions,
   validateScheduleForm,
-} from "./scheduleSessionUtils.mjs";
+} from "../scheduleSessionUtils.mjs";
 
 test("skillsMatch handles casing, punctuation, short skills, and keeps distinct skills separate", () => {
   assert.equal(skillsMatch("python", "Python"), true);

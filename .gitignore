@@ -33,3 +33,15 @@ Thumbs.db
 # Script archive dumps
 _archive/
 **/_archive/
+
+# Runtime user uploads (keep directory skeleton via .gitkeep only)
+backend/uploads/*
+!backend/uploads/.gitkeep
+!backend/uploads/*/
+backend/uploads/*/*
+!backend/uploads/*/.gitkeep
+
+# Logs and coverage
+*.log
+.coverage
+coverage/

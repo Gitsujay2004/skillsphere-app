@@ -2,7 +2,7 @@
 """Seed script: creates 10 test users in MongoDB.
 
 Run from the backend/ directory:
-    python seed_users.py
+    python scripts/seed_users.py
 
 Safe to re-run — skips users that already exist (matched by email).
 """
@@ -11,7 +11,7 @@ import asyncio
 import sys
 import os
 
-sys.path.insert(0, os.path.dirname(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.core.database import init_db
 from app.core.security import hash_password
