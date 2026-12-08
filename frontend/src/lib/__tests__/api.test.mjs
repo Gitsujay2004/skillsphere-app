@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { api } from "../api.js";
+import { api, resolveApiUrl } from "../api.js";
 import { subscribeToast } from "../toast.js";
 
 const originalFetch = globalThis.fetch;
@@ -90,4 +90,12 @@ test("successful API calls do not emit notifications", async () => {
   assert.deepEqual(data, { skills: [] });
   assert.equal(seen.length, 0);
   unsub();
+});
+
+test("resolveApiUrl preserves absolute/data URLs and relative paths without VITE_API_ORIGIN", () => {
+  assert.equal(resolveApiUrl(""), "");
+  assert.equal(resolveApiUrl("https://cdn.example.com/a.png"), "https://cdn.example.com/a.png");
+  assert.equal(resolveApiUrl("data:image/png;base64,abc"), "data:image/png;base64,abc");
+  assert.equal(resolveApiUrl("/api/uploads/resumes/a.pdf"), "/api/uploads/resumes/a.pdf");
+  assert.equal(api.oauthLoginUrl("google"), "/api/oauth/google/login");
 });
