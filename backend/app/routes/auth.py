@@ -23,8 +23,13 @@ from app.core.security import (
     create_access_token,
     get_current_user,
 )
-from app.core.email import send_password_reset_otp_email
-from app.core.sms import send_otp_sms, mask_phone
+from app.core.email import (
+    email_configured,
+    mask_email,
+    send_otp_email,
+    send_password_reset_otp_email,
+)
+from app.core.sms import send_otp_sms, sms_configured, mask_phone
 
 logger = logging.getLogger("skillsphere.auth")
 
@@ -113,26 +118,40 @@ def _hash_verification_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-async def _issue_otp(user: User) -> bool:
+async def _issue_otp(user: User) -> str:
     """Generate a fresh account-verification OTP, store it with an expiry,
-    and send it by SMS to the user's phone.
+    and deliver it by SMS (if Twilio is configured) or Email (via HTTPS/SMTP).
 
-    Returns True if the SMS was actually delivered; when Twilio credentials
-    are missing, send_otp_sms logs the code to the console instead (dev fallback).
+    Falls back to console logging when neither SMS nor email delivery succeeds.
+    Returns the delivery channel: "sms", "email", or "console".
     """
-    if not user.phone_number:
-        logger.warning(
-            "[SMS] Cannot issue OTP for %s — no phone number on file",
-            mask_phone(user.email),
-        )
-        return False
+    if not user.phone_number and not user.email:
+        logger.warning("[OTP] Cannot issue OTP — no phone number or email on file")
+        return "console"
+
     user.phone_otp = _generate_otp()
     user.phone_otp_expires_at = datetime.utcnow() + timedelta(minutes=OTP_EXPIRY_MINUTES)
     user.phone_otp_last_sent_at = datetime.utcnow()
     await user.save()
-    return await send_otp_sms(
-        user.phone_number, user.phone_otp, OTP_EXPIRY_MINUTES
-    )
+
+    if sms_configured() and user.phone_number:
+        if await send_otp_sms(user.phone_number, user.phone_otp, OTP_EXPIRY_MINUTES):
+            return "sms"
+
+    if email_configured() and user.email:
+        if await send_otp_email(user.first_name, user.email, user.phone_otp, OTP_EXPIRY_MINUTES):
+            return "email"
+
+    if user.phone_number and not sms_configured():
+        await send_otp_sms(user.phone_number, user.phone_otp, OTP_EXPIRY_MINUTES)
+    else:
+        logger.warning(
+            "[OTP] DEV FALLBACK - OTP for %s: %s (valid for %d minutes)",
+            mask_email(user.email),
+            user.phone_otp,
+            OTP_EXPIRY_MINUTES,
+        )
+    return "console"
 
 
 async def _issue_reset_otp(user: User) -> bool:
@@ -247,12 +266,13 @@ async def register(body: RegisterRequest):
     # Generate the 6-digit OTP and send it by SMS to the user's phone.
     # Falls back to console logging when Twilio is not configured, so local
     # testing doesn't need real SMS credits.
-    await _issue_otp(user)
+    otp_channel = await _issue_otp(user)
 
     token = create_access_token(str(user.id))
     return {
         "access_token": token,
         "token_type": "bearer",
+        "otp_channel": otp_channel,
         "user": {
             "id": str(user.id),
             "name": user.name,
@@ -381,10 +401,10 @@ async def resend_otp(body: ResendOtpRequest):
     if user.email_verified:
         return {"message": "Phone is already verified", "already_verified": True}
 
-    if not user.phone_number:
+    if not user.phone_number and not user.email:
         raise HTTPException(
             status_code=400,
-            detail="No phone number on file. Contact support to update your account.",
+            detail="No phone number or email on file. Contact support to update your account.",
         )
 
     if user.phone_otp_last_sent_at:
@@ -396,10 +416,12 @@ async def resend_otp(body: ResendOtpRequest):
                 detail=f"Please wait {remaining}s before requesting a new code",
             )
 
-    await _issue_otp(user)
+    channel = await _issue_otp(user)
 
+    target = mask_email(user.email) if channel == "email" else mask_phone(user.phone_number)
     return {
-        "message": f"A new verification code has been sent to {mask_phone(user.phone_number)}"
+        "message": f"A new verification code has been sent to {target}",
+        "otp_channel": channel,
     }
 
 

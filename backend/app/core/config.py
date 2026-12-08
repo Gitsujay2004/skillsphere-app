@@ -143,6 +143,10 @@ class Settings(BaseSettings):
     )
     smtp_from_name: str = "SkillSphere"
 
+    # Optional HTTPS email APIs (recommended on hosts like Render Free that block SMTP ports 465/587)
+    brevo_api_key: str = ""
+    resend_api_key: str = ""
+
     @field_validator("smtp_password")
     @classmethod
     def _normalize_smtp_password(cls, value: str) -> str:

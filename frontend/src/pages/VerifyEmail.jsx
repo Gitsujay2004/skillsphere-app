@@ -132,8 +132,8 @@ export default function VerifyEmail() {
     }
     setResending(true);
     try {
-      await api.resendOtp(user.email);
-      setSuccess(`A new verification code was sent to ${maskPhone(user.phone_number)}.`);
+      const res = await api.resendOtp(user.email);
+      setSuccess(res?.message || `A new verification code was sent to ${maskPhone(user.phone_number)}.`);
       resetDigits();
       setCooldown(RESEND_COOLDOWN_SECONDS);
     } catch (err) {
@@ -152,13 +152,13 @@ export default function VerifyEmail() {
           <div className="w-16 h-16 mx-auto mb-4 rounded-2xl bg-gradient-to-br from-brand-500 to-coral-500 flex items-center justify-center shadow-glow-brand-sm">
             <Smartphone size={48} className="text-white" strokeWidth={1.75} />
           </div>
-          <h1 className="page-title !text-3xl mb-2">Verify your phone</h1>
+          <h1 className="page-title !text-3xl mb-2">Verify your account</h1>
           <p className="text-stone-500 dark:text-stone-400 mb-6 text-sm">
-            We sent a 6-digit code to{" "}
+            We sent a 6-digit verification code to{" "}
             <span className="font-semibold text-stone-700 dark:text-stone-200">
-              {masked}
+              {user?.email || masked}
             </span>
-            . Enter it below to verify your account.
+            {user?.email && masked ? ` (or ${masked} when SMS is active)` : ""}. Enter it below to verify your account.
           </p>
 
           {error && (
@@ -218,7 +218,7 @@ export default function VerifyEmail() {
           </p>
 
           <p className="text-xs text-stone-400 dark:text-stone-500 mt-5">
-            Running locally without Twilio? The current code is printed in the backend console.
+            Check your email inbox (and Spam folder). Running locally without email/SMS configured? The code is printed in the backend console.
           </p>
         </div>
       </div>

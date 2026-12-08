@@ -1,8 +1,10 @@
 import logging
 import os
 from email.message import EmailMessage
+from typing import Optional
 
 import aiosmtplib
+import httpx
 
 from app.core.config import BACKEND_DIR, settings
 
@@ -27,6 +29,11 @@ def smtp_configured() -> bool:
         and settings.smtp_from_email
         and "replace" not in settings.smtp_password.lower()
     )
+
+
+def email_configured() -> bool:
+    """True when an HTTPS email API (Brevo/Resend) or SMTP is configured."""
+    return bool(settings.brevo_api_key or settings.resend_api_key or smtp_configured())
 
 
 def smtp_password_normalized() -> str:
@@ -113,19 +120,86 @@ def _password_format_summary() -> str:
     )
 
 
+async def _send_via_https_api(to_email: str, subject: str, body_html: str) -> Optional[bool]:
+    """Try sending via Brevo or Resend HTTPS API (Port 443). Returns None if neither is configured."""
+    sender_email = settings.smtp_from_email or settings.smtp_username
+    if settings.brevo_api_key:
+        if not sender_email:
+            logger.warning("[EMAIL] BREVO_API_KEY is set but SMTP_FROM_EMAIL is empty.")
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(
+                    "https://api.brevo.com/v3/smtp/email",
+                    headers={
+                        "api-key": settings.brevo_api_key,
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "sender": {"name": settings.smtp_from_name, "email": sender_email},
+                        "to": [{"email": to_email}],
+                        "subject": subject,
+                        "htmlContent": body_html,
+                    },
+                )
+            if resp.status_code < 400:
+                logger.info("[EMAIL] Sent '%s' via Brevo to %s", subject, mask_email(to_email))
+                return True
+            logger.error("[EMAIL] Brevo send to %s failed: HTTP %s %s", mask_email(to_email), resp.status_code, resp.text[:300])
+            return False
+        except Exception:
+            logger.error("[EMAIL] Brevo send to %s FAILED", mask_email(to_email), exc_info=True)
+            return False
+
+    if settings.resend_api_key:
+        from_header = (
+            f"{settings.smtp_from_name} <{sender_email}>"
+            if sender_email
+            else f"{settings.smtp_from_name} <onboarding@resend.dev>"
+        )
+        try:
+            async with httpx.AsyncClient(timeout=15) as client:
+                resp = await client.post(
+                    "https://api.resend.com/emails",
+                    headers={
+                        "Authorization": f"Bearer {settings.resend_api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "from": from_header,
+                        "to": [to_email],
+                        "subject": subject,
+                        "html": body_html,
+                    },
+                )
+            if resp.status_code < 400:
+                logger.info("[EMAIL] Sent '%s' via Resend to %s", subject, mask_email(to_email))
+                return True
+            logger.error("[EMAIL] Resend send to %s failed: HTTP %s %s", mask_email(to_email), resp.status_code, resp.text[:300])
+            return False
+        except Exception:
+            logger.error("[EMAIL] Resend send to %s FAILED", mask_email(to_email), exc_info=True)
+            return False
+
+    return None
+
+
 async def send_email(to_email: str, subject: str, body_html: str) -> bool:
-    """Send an HTML email via SMTP. Returns True on success, False otherwise.
+    """Send an HTML email via HTTPS API (if configured) or SMTP.
 
     Port/security pairing is derived from the configured port so 587 uses
     STARTTLS and 465 uses implicit TLS — the two are NOT interchangeable.
     There is NO console fallback: a missing config or a failed send means the
     recipient gets no email, and the error is logged with the handshake stage.
     """
+    https_result = await _send_via_https_api(to_email, subject, body_html)
+    if https_result is not None:
+        return https_result
+
     if not smtp_configured():
         logger.warning(
-            "[EMAIL] SMTP is not configured — set SMTP_HOST/SMTP_USERNAME/"
-            "SMTP_PASSWORD/SMTP_FROM_EMAIL in backend/.env, otherwise the email "
-            "to %s is NOT sent and no OTP is delivered.",
+            "[EMAIL] Email delivery is not configured — set BREVO_API_KEY / RESEND_API_KEY "
+            "or SMTP_* in backend/.env, otherwise the email to %s is NOT sent.",
             mask_email(to_email),
         )
         return False
